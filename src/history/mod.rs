@@ -210,6 +210,57 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    fn toml_escaped_path(root: &std::path::Path) -> String {
+        root.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+
+    fn multiroot_manifest(root_a: &std::path::Path, root_b: &std::path::Path) -> PluginManifest {
+        let toml = format!(
+            r#"
+id = "sample"
+name = "Sample"
+menu_label = "Sa"
+order = 1
+engine = "http-api"
+requires_reader = ["reading-history", "history-extra-roots"]
+[[windows]]
+label = "5H"
+role = "primary"
+[windows.period]
+mode = "assumed"
+assumed = 300
+[windows.source]
+used_percent_path = "p"
+resets_at_path = "r"
+[http]
+[[http.request]]
+url = "https://example.com/u"
+[history]
+format = "claude-transcripts"
+root = "{root_a}"
+extra_roots = ["{root_b}"]
+glob = "*.jsonl"
+"#,
+            root_a = toml_escaped_path(root_a),
+            root_b = toml_escaped_path(root_b)
+        );
+        PluginManifest::from_str(&toml).unwrap()
+    }
+
+    #[test]
+    fn multiroot_fixture_round_trips_windows_shaped_paths() {
+        let root_a = std::path::Path::new(r"C:\Users\demo\Temp\cli");
+        let root_b = std::path::Path::new(r"C:\Users\demo\Temp\ide");
+        let manifest = multiroot_manifest(root_a, root_b);
+        let history = manifest.history.expect("fixture has a [history] section");
+
+        assert_eq!(history.root, root_a.display().to_string());
+        assert_eq!(history.extra_roots, vec![root_b.display().to_string()]);
+    }
+
     #[test]
     fn scan_tick_scans_primary_and_extra_roots_together() {
         let base = std::env::temp_dir().join(format!("tickover-multiroot-{}", std::process::id()));
@@ -240,36 +291,7 @@ mod tests {
         std::fs::write(root_a.join("a.jsonl"), format!("{}\n", line("m1", 100))).unwrap();
         std::fs::write(root_b.join("b.jsonl"), format!("{}\n", line("m2", 200))).unwrap();
 
-        let toml = format!(
-            r#"
-id = "sample"
-name = "Sample"
-menu_label = "Sa"
-order = 1
-engine = "http-api"
-requires_reader = ["reading-history", "history-extra-roots"]
-[[windows]]
-label = "5H"
-role = "primary"
-[windows.period]
-mode = "assumed"
-assumed = 300
-[windows.source]
-used_percent_path = "p"
-resets_at_path = "r"
-[http]
-[[http.request]]
-url = "https://example.com/u"
-[history]
-format = "claude-transcripts"
-root = "{root_a}"
-extra_roots = ["{root_b}"]
-glob = "*.jsonl"
-"#,
-            root_a = root_a.display(),
-            root_b = root_b.display()
-        );
-        let manifest = PluginManifest::from_str(&toml).unwrap();
+        let manifest = multiroot_manifest(&root_a, &root_b);
         let known: HashSet<&str> = ["sample"].into_iter().collect();
         let mut store = store::HistoryStore::open(&store_dir).unwrap();
         let manifests = vec![manifest];
