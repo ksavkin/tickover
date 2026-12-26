@@ -6543,14 +6543,15 @@ fn quota_pace(w: &Window, used: f64, sampled_at: u64, now: u64) -> Option<(f32, 
         let tone = if rounded >= 90.0 { 2 } else { 1 };
         return Some((rounded as f32, tone, None));
     }
-    // Reaching the cap before reset is the crit state. The clamp protects a
-    // large integer losing a few seconds through its f64 conversion; equality
-    // is routed back to the near-cap case below, never presented as early.
+    // Reaching the cap before reset is the crit state. Round the estimated
+    // second upward before comparing it: a sub-second f64 artifact below the
+    // reset must not become a one-second red early-cap claim. The clamp still
+    // protects a large integer losing a few seconds through its conversion.
     let cap_elapsed = elapsed as f64 * 100.0 / used;
     if !cap_elapsed.is_finite() || cap_elapsed.is_sign_negative() {
         return None;
     }
-    let caps_at = start.saturating_add(cap_elapsed as u64).min(reset);
+    let caps_at = start.saturating_add(cap_elapsed.ceil() as u64).min(reset);
     if caps_at >= reset {
         return Some((100.0, 2, None));
     }
@@ -6799,6 +6800,34 @@ mod quota_pace_tests {
         let (pct, tone, caps_at) = quota_pace(&w, 50.0, PERIOD / 2, PERIOD / 2)
             .expect("the window remains open at the sample");
         assert_eq!((pct, tone, caps_at), (100.0, 2, None));
+    }
+
+    #[test]
+    fn integer_minute_boundary_rounds_to_reset_not_an_early_cap() {
+        // A real integer-minute period, unlike the previous large-integer
+        // regression. Mathematically this is exactly 100% at reset:
+        // 10.21 * 90_000 / 9_189 == 100. IEEE f64 instead rounds the
+        // projected pace a hair high and the inverse cap time a hair low.
+        const PERIOD_MINUTES: u64 = 1_500;
+        const PERIOD: u64 = PERIOD_MINUTES * 60;
+        const ELAPSED: u64 = 9_189;
+        const USED: f64 = 10.21;
+        let w = primary(PERIOD, PERIOD_MINUTES); // start = 0, reset = PERIOD
+        let projected = USED * PERIOD as f64 / ELAPSED as f64;
+        let cap_elapsed = ELAPSED as f64 * 100.0 / USED;
+        assert!(projected > 100.0, "the IEEE rounding trigger must be real");
+        assert!(
+            cap_elapsed > (PERIOD - 1) as f64 && cap_elapsed < PERIOD as f64,
+            "the same boundary must be less than one second below reset"
+        );
+
+        let (pct, tone, caps_at) =
+            quota_pace(&w, USED, ELAPSED, ELAPSED).expect("the window is open and past its floor");
+        assert_eq!(
+            (pct, tone, caps_at),
+            (100.0, 2, None),
+            "a sub-second rounding artifact must not become a red early-cap forecast"
+        );
     }
 
     #[test]
