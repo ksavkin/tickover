@@ -6909,7 +6909,16 @@ fn activity_data(
     };
     let footer_left = match sum.state {
         PanelState::EmptyRange => format!("streak ended at {}d", sum.streak_ended),
-        _ => format!("{}-day streak · {} sessions", sum.streak_days, sum.sessions),
+        _ => format!(
+            "{}-day streak · {} {}",
+            sum.streak_days,
+            sum.sessions,
+            if sum.sessions == 1 {
+                "session"
+            } else {
+                "sessions"
+            }
+        ),
     };
     // The card's own reason to exist: at least one enabled provider that can
     // actually publish local history. Read here, not assumed by a caller

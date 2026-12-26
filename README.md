@@ -221,8 +221,10 @@ Six things worth a look:
 - **Pacing is a pure state machine** on a monotonic clock
   (`src/plugin/throttle.rs`): floor, doubling backoff, stop on 401 lifted
   only by a changed credential — tested without sleeping.
-- **An edited manifest is never overwritten.** `src/plugin/seed.rs` upgrades
-  a shipped copy only while it still hashes to one this app wrote.
+- **Automatic bundled upgrades preserve edits.** `src/plugin/seed.rs` upgrades
+  a shipped copy only while it still hashes to one this app wrote. Choosing
+  **Reset plugins** restores all five bundled manifests, including edited or
+  removed copies, and leaves third-party manifests untouched.
 - **Updates are checked before they are parsed.** `src/plugin/registry.rs`
   hashes the raw bytes first and contains the install path; a fresh install
   refuses to clobber an existing file, an update writes a sibling temp file
