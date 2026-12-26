@@ -23,7 +23,7 @@ a single semantic "live" dot.
 | Hairline, strong | `#333a45` |
 | Text | `#e7eaf0` |
 | Dim text | `#9aa3b2` |
-| Faint text | `#626b7a` |
+| Faint text | `#838e9f` |
 | Accent, mint (< 70%) | `#3ddc97` |
 | Accent, amber (70–89%) | `#f4b740` |
 | Accent, red (≥ 90%) | `#f26d6d` |
