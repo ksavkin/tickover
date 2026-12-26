@@ -518,6 +518,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = AppWindow::new()?;
     app.set_mono_family(ss(mono_family()));
+    app.set_reset_plugins_prompt(ss(reset_plugins_prompt()));
     app.set_autostart(autostart::is_enabled());
 
     // First-run seeding happens exactly once, here — never inside
@@ -1282,17 +1283,23 @@ fn wire_plugin_manager_callbacks(app: &AppWindow, ctx: &Ctx) {
     {
         let ctx = ctx.clone();
         app.on_reset_plugins(move || {
-            // This is an overwrite, not a refresh: get an explicit native
-            // answer before even resolving the plugin directory or touching
-            // the live cache. A closed or unavailable dialog fails closed.
-            let confirmed = confirm_reset_plugins();
-            // Just like removal, the native dialog took focus. Reset this
-            // after it closes so the queued focus-loss event cannot hide the
-            // settings sheet immediately after either answer.
-            ctx.shown_at.set(Instant::now());
-            if !confirmed {
+            let Some(app) = ctx.weak.upgrade() else {
+                return;
+            };
+            // This is an overwrite, not a refresh. The callback is emitted
+            // only by the in-sheet button with the explicit destructive
+            // label, and this guard makes stale or synthetic callbacks fail
+            // closed before resolving the plugin directory or touching any
+            // cache, reload, or fetch state.
+            if !reset_plugins_is_confirmed_in_settings(
+                app.get_settings_open(),
+                app.get_reset_pending(),
+            ) {
                 return;
             }
+            // Clear the one-shot UI grant before the first filesystem/cache
+            // operation so a duplicate callback cannot reuse it.
+            app.set_reset_pending(false);
             // Restore the built-in codex/claude manifests (leaving any
             // third-party manifest and every user config toggle untouched),
             // then reload the manifest set and re-fetch under it.
@@ -3686,13 +3693,9 @@ fn confirm_remove_plugin(id: &str) -> bool {
     }
 }
 
-/// Native confirmation for restoring the bundled manifest files. This must
-/// stay ahead of the reset callback's first filesystem or cache operation:
-/// unlike a refresh, reseeding deliberately replaces user edits.
-///
-/// The template list is the source of truth for both what the dialog names
-/// and what [`seed::reseed_defaults`] can replace. Any unavailable dialog or
-/// unexpected answer means "Cancel".
+/// Copy for the in-settings confirmation card that precedes restoring bundled
+/// manifest files. The template list is the source of truth for both what the
+/// card names and what [`seed::reseed_defaults`] can replace.
 fn reset_plugins_prompt() -> String {
     let file_names = seed::DEFAULT_TEMPLATES
         .iter()
@@ -3702,6 +3705,14 @@ fn reset_plugins_prompt() -> String {
     format!(
         "Reset bundled plugins?\n\nThis replaces local edits to {file_names}. Missing bundled files will be restored. Third-party plugins and settings stay unchanged."
     )
+}
+
+/// The reset callback must receive the second, explicitly labelled in-sheet
+/// action while Settings remains open. This guard is deliberately pure so its
+/// fail-closed boundary stays testable ahead of all filesystem, cache, reload,
+/// and fetch work in the callback.
+fn reset_plugins_is_confirmed_in_settings(settings_open: bool, reset_pending: bool) -> bool {
+    settings_open && reset_pending
 }
 
 fn reset_plugins_failure_alert(
@@ -3721,42 +3732,6 @@ fn reset_plugins_failure_alert(
             "Some bundled manifests could not be restored. See the diagnostics log for details.",
         ))
     }
-}
-
-fn confirm_reset_plugins() -> bool {
-    let prompt = reset_plugins_prompt();
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            r#"display dialog "{}" buttons {{"Cancel","Reset"}} default button "Cancel" cancel button "Cancel" with icon caution"#,
-            applescript_escape(&prompt)
-        );
-        reset_plugins_confirmed(run_osascript_dialog(&script).as_deref())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
-        };
-        windows_message_box(
-            "Reset bundled plugins",
-            &prompt,
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) == Some(IDYES)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = prompt;
-        false
-    }
-}
-
-/// The pure fail-closed part of the reset dialog. A native dialog may report
-/// any label or no answer at all; only the literal destructive label opens
-/// the reset path.
-#[cfg(any(target_os = "macos", test))]
-fn reset_plugins_confirmed(button: Option<&str>) -> bool {
-    button == Some("Reset")
 }
 
 /// One native message box, returning the clicked button's `ID*` constant —
@@ -20356,11 +20331,11 @@ mod title_tests {
     }
 
     #[test]
-    fn reset_plugins_requires_the_explicit_reset_response() {
-        assert!(reset_plugins_confirmed(Some("Reset")));
-        assert!(!reset_plugins_confirmed(Some("Cancel")));
-        assert!(!reset_plugins_confirmed(Some("Remove")));
-        assert!(!reset_plugins_confirmed(None));
+    fn reset_plugins_requires_open_settings_and_explicit_pending_state() {
+        assert!(reset_plugins_is_confirmed_in_settings(true, true));
+        assert!(!reset_plugins_is_confirmed_in_settings(false, true));
+        assert!(!reset_plugins_is_confirmed_in_settings(true, false));
+        assert!(!reset_plugins_is_confirmed_in_settings(false, false));
     }
 
     #[test]

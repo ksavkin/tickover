@@ -1,6 +1,7 @@
 // Tickover — the popover window.
 import { Theme, Icons } from "theme.slint";
 import { QuotaBlock, ToggleRow, GhostButton, InfoDot, IconButton, BarTip, ResetRelKind, HatchFill } from "widgets.slint";
+import { Button } from "std-widgets.slint";
 
 // Whether a `ProviderData` draws its `windows`/`balances` rows or its
 // `message` line instead — see `ProviderData.status`.
@@ -509,6 +510,13 @@ export component AppWindow inherits Window {
     in-out property <bool> autostart;
     in-out property <bool> menu-bar-text;
     in-out property <bool> settings-open: false;
+    // The built-in manifest names come from Rust's `reset_plugins_prompt`,
+    // whose source of truth is `seed::DEFAULT_TEMPLATES`.
+    in property <string> reset-plugins-prompt: "";
+    // The first compact action sets this; only the separate, explicit
+    // destructive action is allowed to emit the Rust callback while it is
+    // set. It is intentionally local UI state, never saved.
+    in-out property <bool> reset-pending: false;
 
     // The one tooltip bubble the whole panel shares, and which bar raised it.
     // In-out because Rust clears it when the panel is presented: a bubble put
@@ -522,7 +530,10 @@ export component AppWindow inherits Window {
     // could not stay once the info dot — which lives inside the sheet — started
     // using the same bubble: the guard would have hidden the one tooltip the
     // sheet actually has.
-    changed settings-open => { root.tip = { on: false }; }
+    changed settings-open => {
+        root.tip = { on: false };
+        root.reset-pending = false;
+    }
 
     // A bar, or the info dot, reporting that the pointer entered or left it.
     function take-tip(t: BarTip) {
@@ -1414,6 +1425,45 @@ export component AppWindow inherits Window {
                                                     label: "Reset plugins";
                                                     tint: Theme.text-faint;
                                                     button-height: 22px;
+                                                    clicked => {
+                                                        root.reset-pending = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Reset is deliberately a two-step, in-sheet
+                                    // interaction: the compact maintenance action
+                                    // above only reveals this card. Its separate
+                                    // destructive control below is the sole UI
+                                    // source of the Rust callback.
+                                    if root.reset-pending : Rectangle {
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.warn.with-alpha(0.55);
+                                        background: Theme.surface;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 8px;
+                                            Text {
+                                                text: root.reset-plugins-prompt;
+                                                font-size: 10.5px;
+                                                color: Theme.text-dim;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Rectangle { horizontal-stretch: 1; }
+                                                Button {
+                                                    text: "Cancel";
+                                                    primary: true;
+                                                    clicked => { root.reset-pending = false; }
+                                                }
+                                                Button {
+                                                    text: "Reset bundled plugins";
                                                     clicked => { root.reset-plugins(); }
                                                 }
                                             }
