@@ -27,7 +27,10 @@ fn stats_json_fails_when_the_history_store_cannot_commit() {
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     fs::write(
         transcript,
-        r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","sessionId":"sess-1","cwd":"/work/demo","message":{"id":"msg-1","model":"claude-opus-4","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        concat!(
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","sessionId":"sess-1","cwd":"/work/demo","message":{"id":"msg-1","model":"claude-opus-4","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            "\n",
+        ),
     )
     .unwrap();
 
@@ -62,6 +65,14 @@ fn stats_json_fails_when_the_history_store_cannot_commit() {
             .contains("tickover stats: could not commit history store:"),
         "stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+
+    let days = fs::read_to_string(history.join("days.jsonl"))
+        .expect("the complete fixture usage must be ingested before the commit failure");
+    assert!(!days.is_empty(), "the history day log must not be empty");
+    assert!(
+        days.contains("\"input\":1"),
+        "the fixture usage record must reach the history day log: {days}"
     );
 
     let _ = fs::remove_dir_all(&home);
