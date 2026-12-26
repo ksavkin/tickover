@@ -25,9 +25,9 @@ use slint::{
     ComponentHandle, Model, ModelRc, PhysicalPosition, SharedString, Timer, TimerMode, VecModel,
 };
 use tickover::menubar;
-use tickover::model::{
-    Balance, BalanceAmount, ProviderReading, ReadingObservation, Role, TokenRenewal, Window,
-};
+#[cfg(test)]
+use tickover::model::ReadingObservation;
+use tickover::model::{Balance, BalanceAmount, ProviderReading, Role, TokenRenewal, Window};
 use tickover::plugin::auth;
 use tickover::plugin::manifest::{self, EngineKind, PluginManifest};
 use tickover::plugin::registry::{
@@ -3731,7 +3731,7 @@ fn confirm_reset_plugins() -> bool {
             r#"display dialog "{}" buttons {{"Cancel","Reset"}} default button "Cancel" cancel button "Cancel" with icon caution"#,
             applescript_escape(&prompt)
         );
-        return reset_plugins_confirmed(run_osascript_dialog(&script).as_deref());
+        reset_plugins_confirmed(run_osascript_dialog(&script).as_deref())
     }
     #[cfg(target_os = "windows")]
     {
@@ -6078,9 +6078,11 @@ fn provider_data_from_reading(
     let live = reading.error.is_none() && has_actual_figures && freshness.is_current();
     let stale = reading.error.is_none() && has_actual_figures && freshness.is_stale();
     let freshness_label =
-        (reading.error.is_none() && has_actual_figures && !freshness.is_current())
-            .then(|| ss(freshness.label()))
-            .unwrap_or_default();
+        if reading.error.is_none() && has_actual_figures && !freshness.is_current() {
+            ss(freshness.label())
+        } else {
+            ss("")
+        };
     match &reading.error {
         // Windows the provider reported no percentage for are filtered out
         // before they reach the model, so an account can arrive live and yet
