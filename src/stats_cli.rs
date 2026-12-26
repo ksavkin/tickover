@@ -160,7 +160,10 @@ fn run(output: Output, manifests: Vec<PluginManifest>) -> i32 {
             &known,
             &crate::plugin_options,
         );
-        let _ = store.commit();
+        if let Err(e) = store.commit() {
+            eprintln!("tickover stats: could not commit history store: {e}");
+            return 1;
+        }
         guard += 1;
         if !scans.iter().any(|s| s.outcome.partial) || guard >= 60 {
             break;
