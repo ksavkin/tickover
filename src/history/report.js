@@ -24,18 +24,27 @@
     return t.input + t.output + t.cache_read + t.cache_write + t.thinking;
   }
   function costBox() {
-    return { cost: 0, priced: false, partial: false };
+    return { cost: 0, priced: false, partial: false, has_tokens: false, empty_priced: false };
   }
   function addCost(c, r) {
+    var hasTokens = r[I.IN] + r[I.OUT] + r[I.CR] + r[I.CW] + r[I.TH] > 0;
+    if (hasTokens) c.has_tokens = true;
     if (r[I.COST] === null) {
-      if (r[I.IN] + r[I.OUT] + r[I.CR] + r[I.CW] + r[I.TH] > 0) c.partial = true;
+      if (hasTokens) c.partial = true;
     } else {
-      c.cost += r[I.COST];
-      c.priced = true;
+      if (hasTokens) {
+        c.cost += r[I.COST];
+        c.priced = true;
+      } else {
+        c.empty_priced = true;
+      }
     }
   }
-  function costOf(c) {
-    return { cost: c.priced ? c.cost : null, partial: c.priced && c.partial };
+  function costOf(c, hasTokens) {
+    if (hasTokens === undefined) hasTokens = c.has_tokens;
+    // A zero-token price is evidence only when this aggregate has no tokens.
+    var priced = c.priced || (!hasTokens && c.empty_priced);
+    return { cost: priced ? c.cost : null, partial: priced && c.partial };
   }
   function ranked(map, name) {
     return Object.keys(map)
@@ -175,13 +184,15 @@
       add(daily[day] || (daily[day] = zero()), r);
 
       var ds = dailySeries[day] || (dailySeries[day] = {
-        tokens: 0, box: costBox(), by_provider: {}, by_model: {}, by_project: {}
+        tokens: 0, messages: 0, box: costBox(), by_provider: {}, by_model: {}, by_project: {}
       });
       ds.tokens += s;
+      ds.messages += r[I.MSG];
       addCost(ds.box, r);
       var addBucket = function (map, key) {
-        var b = map[key] || (map[key] = { tokens: 0, box: costBox() });
+        var b = map[key] || (map[key] = { tokens: 0, messages: 0, box: costBox() });
         b.tokens += s;
+        b.messages += r[I.MSG];
         addCost(b.box, r);
       };
       addBucket(ds.by_provider, p);
@@ -357,6 +368,8 @@
   }
   function chartValues(a, metric, group, weekly, keys) {
     var buckets = {}, totals = {}, unpriced = {}, known = {}, available = metric !== "cost", partial = false;
+    // Grouping must not let an empty priced model bypass usage elsewhere.
+    var hasTokens = a.total ? sum(a.total) > 0 : undefined;
     keys.forEach(function (k) { buckets[k] = {}; });
     Object.keys(a.daily_series).forEach(function (day) {
       var bk = weekly ? monday(day) : day;
@@ -366,7 +379,8 @@
       Object.keys(src).forEach(function (item) {
         var entry = src[item], val = entry.tokens;
         if (metric === "cost") {
-          if (!entry.box.priced) {
+          var entryCost = costOf(entry.box, hasTokens);
+          if (entryCost.cost === null) {
             if (entry.tokens > 0) {
               partial = true;
               unpriced[bk] = true;
@@ -374,12 +388,12 @@
             return;
           }
           available = true;
-          if (entry.tokens > 0) known[bk] = true;
-          if (entry.box.partial) {
+          if (entry.tokens > 0 || entry.messages > 0) known[bk] = true;
+          if (entryCost.partial) {
             partial = true;
             unpriced[bk] = true;
           }
-          val = entry.box.cost;
+          val = entryCost.cost;
         }
         buckets[bk][item] = (buckets[bk][item] || 0) + val;
         totals[item] = (totals[item] || 0) + val;

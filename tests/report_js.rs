@@ -928,3 +928,123 @@ fn report_microcopy_uses_singular_count_labels() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zero_token_prices_do_not_mask_unpriced_usage_but_valid_zero_costs_remain() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("zero-token-price-coverage");
+    let mut priced_empty = line(
+        "2026-09-20T10",
+        "claude",
+        "alpha",
+        "claude-sonnet-4-6",
+        "s-priced-empty",
+        0,
+    );
+    priced_empty.messages = 1;
+    let unpriced = line(
+        "2026-09-20T10",
+        "claude",
+        "alpha",
+        "mystery-model-x",
+        "s-unpriced",
+        2,
+    );
+    let store = store_of(&dir, &[priced_empty, unpriced]);
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"(() => {
+          var a = r.aggregate(data, null, null);
+          var day = data.days[0];
+          var chart = r.chartValues(a, "cost", "provider", false, [day]);
+          var modelChart = r.chartValues(a, "cost", "model", false, [day]);
+          var pricedModel = data.models.map(function (m) { return m.name; }).indexOf("claude-sonnet-4-6");
+          var emptyData = Object.assign({}, data, {
+            rows: data.rows.filter(function (row) { return row[4] === pricedModel; })
+          });
+          var empty = r.aggregate(emptyData, null, null);
+          var emptyChart = r.chartValues(empty, "cost", "provider", false, [day]);
+          var csv = r.buildCsv(a, data).trim().split("\n").slice(1).map(function (line) {
+            var cells = line.split(",");
+            return { model: cells[1], cost: cells[8] };
+          }).sort(function (a, b) { return a.model < b.model ? -1 : a.model > b.model ? 1 : 0; });
+          return {
+            total: { cost: a.cost, partial: a.partial },
+            provider: a.provider_costs.claude,
+            project: a.project_costs.alpha,
+            pricedModel: a.provider_models.claude.filter(function (entry) {
+              return entry[0] === "claude-sonnet-4-6";
+            })[0][2],
+            csv: csv,
+            chart: {
+              available: chart.available, partial: chart.partial,
+              known: !!chart.known[day], unpriced: !!chart.unpriced[day]
+            },
+            modelChart: {
+              available: modelChart.available, partial: modelChart.partial,
+              known: !!modelChart.known[day], unpriced: !!modelChart.unpriced[day]
+            },
+            emptyOnly: {
+              cost: empty.cost, partial: empty.partial,
+              available: emptyChart.available, known: !!emptyChart.known[day]
+            }
+          };
+        })()"#,
+    );
+    assert_eq!(out["total"], json!({ "cost": null, "partial": false }));
+    assert_eq!(out["provider"], json!({ "cost": null, "partial": false }));
+    assert_eq!(out["project"], json!({ "cost": null, "partial": false }));
+    assert_eq!(out["pricedModel"], json!({ "cost": 0, "partial": false }));
+    assert_eq!(
+        out["csv"],
+        json!([
+            { "model": "(all)", "cost": "" },
+            { "model": "claude-sonnet-4-6", "cost": "0.0000" },
+            { "model": "mystery-model-x", "cost": "" }
+        ])
+    );
+    assert_eq!(
+        out["chart"],
+        json!({ "available": false, "partial": false, "known": false, "unpriced": true })
+    );
+    assert_eq!(
+        out["modelChart"],
+        json!({ "available": false, "partial": false, "known": false, "unpriced": true })
+    );
+    assert_eq!(
+        out["emptyOnly"],
+        json!({ "cost": 0, "partial": false, "available": true, "known": true })
+    );
+
+    let dir2 = tmpdir("positive-free-price");
+    let store2 = store_of(
+        &dir2,
+        &[line(
+            "2026-09-20T10",
+            "claude",
+            "alpha",
+            "claude-sonnet-4-6",
+            "s-free",
+            1,
+        )],
+    );
+    let data2 = payload(&store2, &stats(&store2), true);
+    let free = run_node(
+        &dir2,
+        &data2,
+        r#"(() => {
+          var freeData = Object.assign({}, data, {
+            rows: data.rows.map(function (row) { var copy = row.slice(); copy[13] = 0; return copy; })
+          });
+          var a = r.aggregate(freeData, null, null);
+          return { cost: a.cost, partial: a.partial };
+        })()"#,
+    );
+    assert_eq!(free, json!({ "cost": 0, "partial": false }));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
