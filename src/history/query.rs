@@ -139,7 +139,9 @@ pub struct Stats {
 pub const ALL_DAYS: u32 = 365_000;
 
 /// Compute everything [`Stats`] exposes over the store's live buckets.
-/// `days` bounds `daily`/`heatmap` lookback; all-time groupings ignore it.
+/// `days` bounds only `daily`, as that many inclusive local calendar dates
+/// ending today (zero produces no entries). `heatmap` stays fixed at 52 weeks,
+/// and all-time groupings ignore `days`.
 /// `enabled` is the providers the user hasn't disabled — a disabled
 /// provider's stored buckets stay on disk but drop out of every figure,
 /// matching what its hidden quota card already implies.
@@ -152,7 +154,15 @@ pub fn compute(
     let today = now.date_naive();
     let week_start = today - Duration::days(today.weekday().num_days_from_monday() as i64);
     let month_start = today.with_day(1).unwrap_or(today);
-    let daily_floor = today - Duration::days(i64::from(days));
+    // `days` includes today: one day is today only, and zero has no
+    // entries. Use the checked form because callers are allowed any `u32`;
+    // a lookback beyond chrono's representable past simply reaches its
+    // earliest date instead of overflowing.
+    let daily_floor = days.checked_sub(1).map(|previous_days| {
+        today
+            .checked_sub_signed(Duration::days(i64::from(previous_days)))
+            .unwrap_or(NaiveDate::MIN)
+    });
 
     let mut st = Stats {
         providers: Vec::new(),
@@ -252,7 +262,7 @@ pub fn compute(
         let wd = local.weekday().num_days_from_monday() as usize;
         st.weekday_hours[wd][local.hour() as usize] += d.sum();
         *day_totals.entry(day).or_default() += d.sum();
-        if day >= daily_floor {
+        if daily_floor.is_some_and(|floor| day >= floor && day <= today) {
             st.daily.entry(day).or_default().add(d);
         }
 
@@ -1025,6 +1035,72 @@ mod tests {
         assert_eq!(st.by_provider["claude"].cache_read, 200);
         // cache-hit = read / (read + written + fresh) = 200/300
         assert!((st.by_provider["claude"].cache_hit_pct().unwrap() - 66.66).abs() < 0.1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_covers_exactly_the_requested_local_calendar_days() {
+        // `daily` describes local calendar days, so build each fixture at a
+        // valid local hour rather than assuming a UTC day maps one-to-one
+        // across the local offset or a DST transition.
+        fn hour_on_local_day(day: NaiveDate) -> String {
+            for hour in 0..24 {
+                let local = Local
+                    .from_local_datetime(&day.and_hms_opt(hour, 0, 0).unwrap())
+                    .single();
+                if let Some(local) = local {
+                    return local.with_timezone(&Utc).format("%Y-%m-%dT%H").to_string();
+                }
+            }
+            panic!("no unambiguous local hour on {day}");
+        }
+
+        let dir = tmpdir("daily-calendar-boundary");
+        let mut store = HistoryStore::open(&dir).unwrap();
+        let today = Local::now().date_naive();
+        let yesterday = today.checked_sub_signed(Duration::days(1)).unwrap();
+        let day_29 = today.checked_sub_signed(Duration::days(29)).unwrap();
+        let day_30 = today.checked_sub_signed(Duration::days(30)).unwrap();
+        let tomorrow = today.checked_add_signed(Duration::days(1)).unwrap();
+        store
+            .append_days(&[
+                line(&hour_on_local_day(today), "claude", "p", 1),
+                line(&hour_on_local_day(yesterday), "claude", "p", 1),
+                line(&hour_on_local_day(day_29), "claude", "p", 1),
+                line(&hour_on_local_day(day_30), "claude", "p", 1),
+                line(&hour_on_local_day(tomorrow), "claude", "p", 1),
+            ])
+            .unwrap();
+
+        let enabled = enabled_all();
+        let thirty = compute(&store, 30, &enabled);
+        assert_eq!(
+            thirty.daily.keys().copied().collect::<Vec<_>>(),
+            vec![day_29, yesterday, today],
+            "30 days includes today and the previous 29 local dates"
+        );
+        assert_eq!(thirty.total.input, 5, "all-time totals remain unbounded");
+
+        let one = compute(&store, 1, &enabled);
+        assert_eq!(
+            one.daily.keys().copied().collect::<Vec<_>>(),
+            vec![today],
+            "one day is today only"
+        );
+
+        let zero = compute(&store, 0, &enabled);
+        assert!(zero.daily.is_empty(), "zero days has no daily entries");
+
+        let all_representable = compute(&store, u32::MAX, &enabled);
+        assert!(
+            all_representable.daily.contains_key(&day_30),
+            "an arbitrary u32 lookback does not overflow the local-date floor"
+        );
+        assert!(
+            !all_representable.daily.contains_key(&tomorrow),
+            "future local dates never belong to daily"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
