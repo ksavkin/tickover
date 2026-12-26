@@ -229,6 +229,22 @@ fn migrate_legacy_dir_at(old: &Path, new: &Path) -> Result<bool, std::io::Error>
 /// wrong is silently skipping a backup instead of trying the next name.
 const CORRUPT_BACKUP_MAX_ATTEMPTS: u32 = 100;
 
+#[cfg(test)]
+const TEST_CORRUPT_BACKUP_SECS: u64 = 1_798_299_567;
+
+#[cfg(test)]
+fn corrupt_backup_secs() -> u64 {
+    TEST_CORRUPT_BACKUP_SECS
+}
+
+#[cfg(not(test))]
+fn corrupt_backup_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Save whatever is at `path` right now aside as `<name>.corrupt-<unix
 /// secs>` (or a `-<n>`-suffixed sibling, see [`CORRUPT_BACKUP_MAX_ATTEMPTS`]),
 /// unless it already parses as a JSON **object**. [`load`] treats anything
@@ -278,10 +294,7 @@ fn backup_if_corrupt(path: &std::path::Path) {
         Ok(_) => "parsed, but wasn't a JSON object",
         Err(_) => "did not parse as JSON",
     };
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = corrupt_backup_secs();
     let stem = path.file_name().unwrap_or_default().to_os_string();
     for attempt in 1..=CORRUPT_BACKUP_MAX_ATTEMPTS {
         let mut backup_name = stem.clone();
@@ -1348,10 +1361,7 @@ mod tests {
             let corrupt = "{not valid json";
             std::fs::write(&p, corrupt).expect("seed a corrupt file");
 
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            let secs = corrupt_backup_secs();
             let stem = p.file_name().unwrap().to_os_string();
             let name_for = |suffix: &str| {
                 let mut n = stem.clone();
