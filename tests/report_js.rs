@@ -610,3 +610,321 @@ fn build_csv_escapes_fields_per_rfc4180() {
     assert!(csv.contains("Codex,gpt-5,"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn static_cost_report_starts_with_a_token_chart_until_the_script_initializes() {
+    let dir = tmpdir("static-token-chart");
+    let store = store_of(
+        &dir,
+        &[line(
+            "2026-09-20T10",
+            "claude",
+            "alpha",
+            "claude-sonnet-4",
+            "s1",
+            1,
+        )],
+    );
+    let st = stats(&store);
+    let data = payload(&store, &st, true);
+    let path = dir.join("report.html");
+    report::write(&st, Some(path.clone()), true, &[], &[], &data).unwrap();
+    let html = std::fs::read_to_string(path).unwrap();
+    let static_html = &html[..html.find(r#"<script type="application/json""#).unwrap()];
+
+    assert!(static_html.contains(r#"data-k="ch-note">tokens per day, 1 day</span>"#));
+    assert!(static_html.contains(r#"data-m="cost" aria-pressed="false">Cost ($)</button>"#));
+    assert!(static_html.contains(r#"data-m="tokens" aria-pressed="true">Tokens</button>"#));
+    assert!(static_html.contains(r#"<div id="ch-card" class="card""#));
+    assert!(!static_html.contains("API-equiv USD per"));
+    assert!(static_html.contains("1 session · 1 msg"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_sparklines_keep_token_units_when_costs_are_enabled() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("project-sparkline-units");
+    let priced = line(
+        "2026-09-20T10",
+        "claude",
+        "alpha",
+        "claude-sonnet-4-6",
+        "s-priced",
+        1,
+    );
+    let unpriced = line(
+        "2026-09-21T10",
+        "claude",
+        "alpha",
+        "mystery-model-x",
+        "s-unpriced",
+        2,
+    );
+    let store = store_of(&dir, &[priced.clone(), unpriced.clone()]);
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        "(() => { var a = r.aggregate(data, null, null); return { days: data.days, daily: a.project_daily.alpha }; })()",
+    );
+    let days = out["days"].as_array().unwrap();
+    let tokens = |line: &DayLine| {
+        line.input + line.output + line.cache_read + line.cache_write + line.thinking
+    };
+    assert_eq!(
+        out["daily"][days[0].as_str().unwrap()],
+        json!(tokens(&priced))
+    );
+    assert_eq!(
+        out["daily"][days[1].as_str().unwrap()],
+        json!(tokens(&unpriced))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cost_mode_cards_leave_an_unpriced_current_range_unavailable() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("unpriced-card-units");
+    let store = store_of(
+        &dir,
+        &[
+            line(
+                "2026-09-20T10",
+                "claude",
+                "alpha",
+                "claude-sonnet-4-6",
+                "s-priced",
+                1,
+            ),
+            line(
+                "2026-09-21T10",
+                "claude",
+                "alpha",
+                "mystery-model-x",
+                "s-unpriced",
+                2,
+            ),
+        ],
+    );
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"(() => {
+          function tokens(a) { var t = a.total; return t.input + t.output + t.cache_read + t.cache_write + t.thinking; }
+          var prev = r.aggregate(data, data.days[0], data.days[0]);
+          var cur = r.aggregate(data, data.days[1], data.days[1]);
+          var perDay = r.metricValue(true, cur.cost, tokens(cur), cur.active_days);
+          var prevPerDay = r.metricValue(true, prev.cost, tokens(prev), prev.active_days);
+          var pace = r.metricValue(true, cur.cost, tokens(cur), 1);
+          var tokenMode = r.metricValue(false, cur.cost, tokens(cur), 1);
+          return {
+            curCost: cur.cost, prevCost: prev.cost,
+            perDay: r.metricText(true, perDay, cur.partial, false),
+            pace: r.metricText(true, pace === null ? null : pace * 30, cur.partial, true),
+            delta: r.fmtDelta(perDay, prevPerDay),
+            zero: r.metricText(true, r.metricValue(true, 0, tokens(cur), 1), false, false),
+            tokenMode: r.metricText(false, tokenMode, false, false),
+            expectedTokens: r.fmtTokens(tokens(cur))
+          };
+        })()"#,
+    );
+    assert!(out["curCost"].is_null());
+    assert!(out["prevCost"].is_number());
+    assert_eq!(out["perDay"], json!("—"));
+    assert_eq!(out["pace"], json!("—"));
+    assert_eq!(out["delta"], json!(""));
+    assert_eq!(out["zero"], json!("$0"));
+    assert_eq!(out["tokenMode"], out["expectedTokens"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cost_chart_keeps_known_prices_without_fabricating_unpriced_zeroes() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("cost-chart-coverage");
+    let store = store_of(
+        &dir,
+        &[
+            line(
+                "2026-09-20T10",
+                "claude",
+                "alpha",
+                "claude-sonnet-4-6",
+                "s-priced-1",
+                1,
+            ),
+            line(
+                "2026-09-21T10",
+                "claude",
+                "alpha",
+                "claude-sonnet-4-6",
+                "s-priced-2",
+                1,
+            ),
+            line(
+                "2026-09-21T11",
+                "claude",
+                "alpha",
+                "mystery-model-x",
+                "s-mixed",
+                1,
+            ),
+            line(
+                "2026-09-22T10",
+                "claude",
+                "alpha",
+                "mystery-model-x",
+                "s-unpriced",
+                1,
+            ),
+        ],
+    );
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"(() => {
+          var all = r.aggregate(data, null, null);
+          var last = data.days[data.days.length - 1];
+          var onlyUnpriced = r.aggregate(data, last, last);
+          var mixed = r.chartValues(all, "cost", "model", false, data.days);
+          var combined = r.chartValues(all, "cost", "provider", false, data.days);
+          var unavailable = r.chartValues(onlyUnpriced, "cost", "model", false, [last]);
+          var tokens = r.chartValues(onlyUnpriced, "tokens", "model", false, [last]);
+          var zero = r.chartValues({ daily_series: {
+            "2026-09-24": { by_provider: { known: { tokens: 42, box: { cost: 0, priced: true, partial: false } } } }
+          } }, "cost", "provider", false, ["2026-09-24"]);
+          return {
+            mixed: { available: mixed.available, partial: mixed.partial, models: Object.keys(mixed.totals).sort() },
+            combined: { unpriced: !!combined.unpriced[data.days[1]], known: !!combined.known[data.days[1]] },
+            unavailable: {
+              available: unavailable.available, models: Object.keys(unavailable.totals).sort(),
+              unpriced: !!unavailable.unpriced[last], known: !!unavailable.known[last]
+            },
+            tokens: { available: tokens.available, models: Object.keys(tokens.totals).sort() },
+            zero: { available: zero.available, partial: zero.partial, value: zero.totals.known },
+            tips: {
+              unavailable: r.chartTip("cost", [], true, false, "$0"),
+              blank: r.chartTip("cost", [], false, false, "$0"),
+              zero: r.chartTip("cost", [], false, true, "$0"),
+              mixedZero: r.chartTip("cost", [], true, true, "$0")
+            }
+          };
+        })()"#,
+    );
+    assert_eq!(out["mixed"]["available"], json!(true));
+    assert_eq!(out["mixed"]["partial"], json!(true));
+    assert!(out["mixed"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model == "claude-sonnet-4-6"));
+    assert!(!out["mixed"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model == "mystery-model-x"));
+    assert_eq!(out["combined"], json!({ "unpriced": true, "known": true }));
+    assert_eq!(
+        out["unavailable"],
+        json!({ "available": false, "models": [], "unpriced": true, "known": false })
+    );
+    assert_eq!(
+        out["tokens"],
+        json!({ "available": true, "models": ["mystery-model-x"] })
+    );
+    assert_eq!(
+        out["zero"],
+        json!({ "available": true, "partial": false, "value": 0 })
+    );
+    assert_eq!(
+        out["tips"],
+        json!({
+            "unavailable": "price unavailable",
+            "blank": "no activity",
+            "zero": "$0",
+            "mixedZero": "known prices: $0 · unpriced models excluded"
+        })
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_toggle_inverts_the_effective_system_theme_on_its_first_click() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("theme-first-click");
+    let store = store_of(&dir, &history());
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"(() => {
+          function root() {
+            var classes = {};
+            return {
+              classes: classes,
+              classList: {
+                contains: function (name) { return !!classes[name]; },
+                toggle: function (name, on) { if (on) classes[name] = true; else delete classes[name]; }
+              }
+            };
+          }
+          function names(d) { return Object.keys(d.classes).sort(); }
+          var light = root();
+          r.toggleTheme(light, true);
+          var lightFirst = names(light);
+          r.toggleTheme(light, true);
+          var lightSecond = names(light);
+          var dark = root();
+          r.toggleTheme(dark, false);
+          return { lightFirst: lightFirst, lightSecond: lightSecond, darkFirst: names(dark) };
+        })()"#,
+    );
+    assert_eq!(out["lightFirst"], json!(["dark"]));
+    assert_eq!(out["lightSecond"], json!(["light"]));
+    assert_eq!(out["darkFirst"], json!(["light"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_microcopy_uses_singular_count_labels() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("report-microcopy");
+    let store = store_of(&dir, &history());
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"({
+          oneSession: r.countLabel(1, "session", "sessions"),
+          manySessions: r.countLabel(2, "session", "sessions"),
+          oneMsg: r.countLabel(1, "msg", "msgs"),
+          days: r.chartNote("tokens", false, 1, false),
+          weeks: r.chartNote("tokens", true, 2, false),
+          partialCost: r.chartNote("cost", false, 2, true)
+        })"#,
+    );
+    assert_eq!(out["oneSession"], json!("session"));
+    assert_eq!(out["manySessions"], json!("sessions"));
+    assert_eq!(out["oneMsg"], json!("msg"));
+    assert_eq!(out["days"], json!("tokens per day, 1 day"));
+    assert_eq!(out["weeks"], json!("tokens per week, 2 weeks"));
+    assert_eq!(
+        out["partialCost"],
+        json!("API-equiv USD per day, 2 days, partial — unpriced models excluded")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

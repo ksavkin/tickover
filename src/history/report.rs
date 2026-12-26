@@ -670,7 +670,16 @@ fn headline(h: &mut String, st: &Stats, data: &ReportData, cost_on: bool) {
             "ACTIVE DAYS",
             "days",
             fmt_int(active_days),
-            format!("{sessions} sessions · {} msgs", fmt_int(st.total.messages)),
+            format!(
+                "{sessions} {} · {} {}",
+                if sessions == 1 { "session" } else { "sessions" },
+                fmt_int(st.total.messages),
+                if st.total.messages == 1 {
+                    "msg"
+                } else {
+                    "msgs"
+                },
+            ),
         ),
         (
             "PER ACTIVE DAY",
@@ -796,16 +805,26 @@ fn activity_chart(h: &mut String, st: &Stats, cost_on: bool) {
         }
     }
 
-    let cost_pressed = if cost_on { "true" } else { "false" };
-    let tok_pressed = if cost_on { "false" } else { "true" };
+    // This is a token chart until the browser replaces it with the selected
+    // interactive metric, so its label and selected control must say tokens.
+    let cost_pressed = "false";
+    let tok_pressed = "true";
     let cost_hidden = if cost_on { "" } else { " hidden" };
+    let cadence = if weekly { "week" } else { "day" };
+    let cadence_count = if keys.len() == 1 {
+        cadence
+    } else if weekly {
+        "weeks"
+    } else {
+        "days"
+    };
     let mid_d = keys[keys.len() / 2];
     let _ = write!(
         h,
         r#"<div style="display: flex; flex-direction: column; gap: 12px;">
 <div class="row">
 <h2 class="sec">ACTIVITY OVER TIME</h2>
-<span class="secnote" data-k="ch-note">{unit} per {cadence}, {cnt} {cadence}s</span>
+<span class="secnote" data-k="ch-note">tokens per {cadence}, {cnt} {cadence_count}</span>
 <span class="spacer"></span>
 <div id="chart-metric" class="seg">
 <button type="button" class="btn" data-m="cost" aria-pressed="{cost_pressed}"{cost_hidden}>Cost ($)</button>
@@ -817,14 +836,14 @@ fn activity_chart(h: &mut String, st: &Stats, cost_on: bool) {
 <button type="button" class="btn" data-g="project" aria-pressed="false">Project</button>
 </div>
 </div>
-<div class="card" style="padding: 18px 20px 14px; display: flex; flex-direction: column; gap: 10px;">
+<div id="ch-card" class="card" style="padding: 18px 20px 14px; display: flex; flex-direction: column; gap: 10px;">
 <svg id="ch-svg" viewBox="0 0 {W:.0} {H:.0}" width="100%" role="img" aria-label="Activity over time">{svg}</svg>
 <div class="mono" style="display: flex; justify-content: space-between; font-size: 10px; color: var(--meta);">
 <span data-k="ch-first">{first}</span><span data-k="ch-mid">{mid}</span><span data-k="ch-last">{last}</span>
 </div>
 <div id="ch-legend" class="mono" style="display: flex; flex-wrap: wrap; gap: 16px; font-size: 11px; color: var(--muted);">"#,
-        unit = if cost_on { "API-equiv USD" } else { "tokens" },
-        cadence = if weekly { "week" } else { "day" },
+        cadence = cadence,
+        cadence_count = cadence_count,
         cnt = keys.len(),
         first = keys
             .first()

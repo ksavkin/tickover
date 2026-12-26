@@ -189,7 +189,7 @@
       addBucket(ds.by_project, jName);
 
       var pd = projectDaily[jName] || (projectDaily[jName] = {});
-      pd[day] = (pd[day] || 0) + (data.cost_on && r[I.COST] !== null ? r[I.COST] : s);
+      pd[day] = (pd[day] || 0) + s;
 
       var rate = data.models[r[I.M]].saved_per_mtok;
       if (rate !== null) saved += (r[I.CR] / 1e6) * rate;
@@ -296,6 +296,48 @@
     if (v >= 1000) return "$" + fixed(v / 1000, 1) + "K";
     return v >= 1 ? "$" + fixed(v, 0) : fmtUsd(v);
   }
+  function metricValue(costOn, cost, tokens, divisor) {
+    if (divisor <= 0) return null;
+    return costOn ? (cost === null ? null : cost / divisor) : tokens / divisor;
+  }
+  function metricText(costOn, value, partial, monthly) {
+    if (value === null) return "—";
+    var text = costOn
+      ? (monthly ? fmtHeadlineUsd(value) : fmtUsd(value)) + (partial ? "*" : "")
+      : fmtTokens(Math.round(value));
+    return monthly ? text + "/mo" : text;
+  }
+  function countLabel(n, singular, plural) {
+    return n === 1 ? singular : plural;
+  }
+  function chartNote(metric, weekly, count, partial) {
+    var cadence = weekly ? "week" : "day";
+    return (metric === "cost" ? "API-equiv USD" : "tokens") + " per " + cadence + ", "
+      + count + " " + countLabel(count, cadence, cadence + "s")
+      + (partial ? ", partial — unpriced models excluded" : "");
+  }
+  function chartTip(metric, parts, unpriced, known, zeroText) {
+    if (parts.length) {
+      return parts.join(", ") + (metric === "cost" && unpriced ? " · unpriced models excluded" : "");
+    }
+    if (metric !== "cost") return "no activity";
+    if (unpriced && !known) return "price unavailable";
+    if (unpriced) return "known prices: " + zeroText + " · unpriced models excluded";
+    return known ? zeroText : "no activity";
+  }
+  function toggleTheme(root, systemLight) {
+    var isLight = root.classList.contains("light")
+      || (!root.classList.contains("dark") && systemLight);
+    root.classList.toggle("light", !isLight);
+    root.classList.toggle("dark", isLight);
+  }
+  function fmtDelta(cur, prev) {
+    if (cur === null || prev === null || prev <= 0 || !isFinite(cur) || !isFinite(prev)) return "";
+    var pct = Math.round(((cur - prev) * 100) / prev);
+    if (pct > 0) return "↑ " + pct + "% vs prev";
+    if (pct < 0) return "↓ " + Math.abs(pct) + "% vs prev";
+    return "0% vs prev";
+  }
   function fmtSpan(first, last) {
     if (last <= first) return "1h";
     var hrs = last - first + 1;
@@ -313,12 +355,50 @@
     var denom = t.cache_read + t.input + t.cache_write;
     return denom > 0 ? (t.cache_read * 100) / denom : null;
   }
+  function chartValues(a, metric, group, weekly, keys) {
+    var buckets = {}, totals = {}, unpriced = {}, known = {}, available = metric !== "cost", partial = false;
+    keys.forEach(function (k) { buckets[k] = {}; });
+    Object.keys(a.daily_series).forEach(function (day) {
+      var bk = weekly ? monday(day) : day;
+      if (!buckets[bk]) return;
+      var ds = a.daily_series[day];
+      var src = group === "provider" ? ds.by_provider : group === "model" ? ds.by_model : ds.by_project;
+      Object.keys(src).forEach(function (item) {
+        var entry = src[item], val = entry.tokens;
+        if (metric === "cost") {
+          if (!entry.box.priced) {
+            if (entry.tokens > 0) {
+              partial = true;
+              unpriced[bk] = true;
+            }
+            return;
+          }
+          available = true;
+          if (entry.tokens > 0) known[bk] = true;
+          if (entry.box.partial) {
+            partial = true;
+            unpriced[bk] = true;
+          }
+          val = entry.box.cost;
+        }
+        buckets[bk][item] = (buckets[bk][item] || 0) + val;
+        totals[item] = (totals[item] || 0) + val;
+      });
+    });
+    return {
+      buckets: buckets, totals: totals, unpriced: unpriced, known: known,
+      available: available, partial: available && partial
+    };
+  }
 
   var api = {
     aggregate: aggregate, prevPeriod: prevPeriod, planRatio: planRatio,
     csvRow: csvRow, buildCsv: buildCsv, cacheHit: cacheHit,
     fmtTokens: fmtTokens, fmtInt: fmtInt, fmtUsd: fmtUsd, fmtHeadlineUsd: fmtHeadlineUsd,
-    fmtSpan: fmtSpan, fmtDay: fmtDay, fmtActiveDays: fmtActiveDays
+    fmtSpan: fmtSpan, fmtDay: fmtDay, fmtActiveDays: fmtActiveDays,
+    metricValue: metricValue, metricText: metricText, fmtDelta: fmtDelta,
+    countLabel: countLabel, chartNote: chartNote, chartTip: chartTip, chartValues: chartValues,
+    toggleTheme: toggleTheme
   };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
@@ -352,9 +432,8 @@
   var theme = document.getElementById("theme");
   if (theme) theme.addEventListener("click", function () {
     var d = document.documentElement;
-    d.classList.toggle("light");
-    d.classList.remove("dark");
-    if (!d.classList.contains("light")) d.classList.add("dark");
+    var systemLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    toggleTheme(d, !!systemLight);
   });
 
   var picker = document.getElementById("period");
@@ -362,6 +441,11 @@
 
   function all(selector) {
     return Array.prototype.slice.call(document.querySelectorAll(selector));
+  }
+  function syncChartMetricButtons() {
+    all("#chart-metric [data-m]").forEach(function (b) {
+      b.setAttribute("aria-pressed", String(b.getAttribute("data-m") === chartMetric));
+    });
   }
   function setText(key, value) {
     all('[data-k="' + key + '"]').forEach(function (n) { n.textContent = value; });
@@ -382,14 +466,6 @@
   function usd(cost, partial) {
     return fmtUsd(cost) + (cost !== null && partial ? "*" : "");
   }
-  function fmtDelta(cur, prev) {
-    if (cur === null || prev === null || prev <= 0 || !isFinite(cur) || !isFinite(prev)) return "";
-    var pct = Math.round(((cur - prev) * 100) / prev);
-    if (pct > 0) return "↑ " + pct + "% vs prev";
-    if (pct < 0) return "↓ " + Math.abs(pct) + "% vs prev";
-    return "0% vs prev";
-  }
-
   var first = data.days[0], last = data.generated;
   var curFrom = null, curTo = null;
   var chartMetric = data.cost_on ? "cost" : "tokens";
@@ -433,23 +509,23 @@
 
     setText("card-days", fmtInt(a.active_days));
     setDelta("delta-days", prevA ? fmtDelta(a.active_days, prevA.active_days) : "");
-    setText("card-days-note", fmtInt(a.sessions.length) + " sessions · " + fmtInt(t.messages) + " msgs");
+    setText("card-days-note", fmtInt(a.sessions.length) + " "
+      + countLabel(a.sessions.length, "session", "sessions") + " · " + fmtInt(t.messages) + " "
+      + countLabel(t.messages, "msg", "msgs"));
 
-    var perDayVal = a.active_days > 0
-      ? (data.cost_on && a.cost !== null ? a.cost / a.active_days : tokens / a.active_days) : null;
-    var prevPerDay = prevA && prevA.active_days > 0
-      ? (data.cost_on && prevA.cost !== null ? prevA.cost / prevA.active_days : sum(prevA.total) / prevA.active_days) : null;
-    setText("card-per-day", perDayVal === null ? "—"
-      : data.cost_on && a.cost !== null ? fmtUsd(perDayVal) + star : fmtTokens(Math.round(perDayVal)));
+    var perDayVal = metricValue(data.cost_on, a.cost, tokens, a.active_days);
+    var prevPerDay = prevA
+      ? metricValue(data.cost_on, prevA.cost, sum(prevA.total), prevA.active_days) : null;
+    setText("card-per-day", metricText(data.cost_on, perDayVal, a.partial, false));
     setDelta("delta-per-day", prevA ? fmtDelta(perDayVal, prevPerDay) : "");
     setText("card-per-day-note", data.cost_on ? "API-equiv / active day" : "tokens / active day");
 
-    var paceVal = spanDays > 0
-      ? (data.cost_on && a.cost !== null ? (a.cost / spanDays) * 30 : (tokens / spanDays) * 30) : null;
-    var prevPace = prevA && spanDays > 0
-      ? (data.cost_on && prevA.cost !== null ? (prevA.cost / spanDays) * 30 : (sum(prevA.total) / spanDays) * 30) : null;
-    setText("card-pace", paceVal === null ? "—"
-      : (data.cost_on && a.cost !== null ? fmtHeadlineUsd(paceVal) + star : fmtTokens(Math.round(paceVal))) + "/mo");
+    var paceBase = metricValue(data.cost_on, a.cost, tokens, spanDays);
+    var prevPaceBase = prevA
+      ? metricValue(data.cost_on, prevA.cost, sum(prevA.total), spanDays) : null;
+    var paceVal = paceBase === null ? null : paceBase * 30;
+    var prevPace = prevPaceBase === null ? null : prevPaceBase * 30;
+    setText("card-pace", metricText(data.cost_on, paceVal, a.partial, true));
     setDelta("delta-pace", prevA ? fmtDelta(paceVal, prevPace) : "");
     setText("card-pace-note", "at " + spanDays + "d pace");
 
@@ -465,6 +541,7 @@
   }
 
   function drawChart(a, effFrom, effTo) {
+    syncChartMetricButtons();
     var spanDays = daysBetween(effFrom, effTo) + 1;
     var weekly = spanDays > 90;
     var keys = [], cursor = weekly ? monday(effFrom) : effFrom, endKey = weekly ? monday(effTo) : effTo;
@@ -474,21 +551,20 @@
     }
     var provColor = {}, provName = {};
     data.providers.forEach(function (p) { provColor[p.id] = p.color; provName[p.id] = p.name; });
-    var buckets = {};
-    keys.forEach(function (k) { buckets[k] = {}; });
-    var totals = {};
-    Object.keys(a.daily_series).forEach(function (day) {
-      var bk = weekly ? monday(day) : day;
-      if (!buckets[bk]) return;
-      var ds = a.daily_series[day];
-      var src = chartGroup === "provider" ? ds.by_provider : chartGroup === "model" ? ds.by_model : ds.by_project;
-      Object.keys(src).forEach(function (item) {
-        var entry = src[item];
-        var val = chartMetric === "cost" ? (entry.box.priced ? entry.box.cost : 0) : entry.tokens;
-        buckets[bk][item] = (buckets[bk][item] || 0) + val;
-        totals[item] = (totals[item] || 0) + val;
-      });
-    });
+    var values = chartValues(a, chartMetric, chartGroup, weekly, keys);
+    var buckets = values.buckets, totals = values.totals;
+    var chartCard = document.getElementById("ch-card");
+    setText("ch-first", fmtDay(keys[0]));
+    setText("ch-mid", fmtDay(keys[Math.floor(keys.length / 2)]));
+    setText("ch-last", fmtDay(keys[keys.length - 1]));
+    if (chartMetric === "cost" && !values.available) {
+      if (chartCard) chartCard.hidden = true;
+      fill("ch-svg", "");
+      fill("ch-legend", "");
+      setText("ch-note", "API-equiv USD unavailable — no list price for this period. Switch to Tokens.");
+      return;
+    }
+    if (chartCard) chartCard.hidden = false;
     var rankedKeys = Object.keys(totals).sort(function (x, y) {
       return totals[y] - totals[x] || (x < y ? -1 : x > y ? 1 : 0);
     });
@@ -542,7 +618,8 @@
         svgHtml += '<rect x="' + x.toFixed(1) + '" y="' + curY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" fill="' + colorOf(s, idx) + '" rx="1"/>';
         parts.push(labelOf(s) + ": " + fmtY(v));
       });
-      var tip = (weekly ? "week of " : "") + fmtDay(bk) + " — " + (parts.length ? parts.join(", ") : fmtY(0));
+      var tip = (weekly ? "week of " : "") + fmtDay(bk) + " — "
+        + chartTip(chartMetric, parts, !!values.unpriced[bk], !!values.known[bk], fmtY(0));
       svgHtml += '<rect x="' + (L + i * slot).toFixed(1) + '" y="' + TOP + '" width="' + slot.toFixed(1) + '" height="' + plotH + '" fill="transparent"><title>' + escapeHtml(tip) + '</title></rect>';
     });
     fill("ch-svg", svgHtml);
@@ -550,10 +627,7 @@
       var val = s === "other" ? rankedKeys.slice(6).reduce(function (acc, k) { return acc + (totals[k] || 0); }, 0) : (totals[s] || 0);
       return row("tpl-legend", { c: colorOf(s, idx), name: labelOf(s), v: fmtY(val) });
     }).join(""));
-    setText("ch-note", (chartMetric === "cost" ? "API-equiv USD" : "tokens") + " per " + (weekly ? "week" : "day") + ", " + keys.length + (weekly ? " weeks" : " days"));
-    setText("ch-first", fmtDay(keys[0]));
-    setText("ch-mid", fmtDay(keys[Math.floor(keys.length / 2)]));
-    setText("ch-last", fmtDay(keys[keys.length - 1]));
+    setText("ch-note", chartNote(chartMetric, weekly, keys.length, values.partial));
   }
 
   function metricVal(t, cost, totalCost, col) {
@@ -825,7 +899,7 @@
   all("#chart-metric [data-m]").forEach(function (b) {
     b.addEventListener("click", function () {
       chartMetric = b.getAttribute("data-m");
-      all("#chart-metric [data-m]").forEach(function (x) { x.setAttribute("aria-pressed", String(x === b)); });
+      syncChartMetricButtons();
       if (lastAgg) drawChart(lastAgg, curFrom || first, curTo || last);
     });
   });
