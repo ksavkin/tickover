@@ -375,6 +375,23 @@ pub enum TokenRenewal {
     Unauthorized { token_hash: u64 },
 }
 
+/// When the figures in a provider reading were actually observed.
+///
+/// A reading can be retained while an HTTP surface backs off after a transient
+/// failure. In that case the timestamp still names the original successful
+/// response, while `held_after_failure` says the app is knowingly showing a
+/// last-known value rather than a current one. `None` means the engine had no
+/// trustworthy wall-clock timestamp to attach; it is deliberately not filled
+/// with a rendering-time fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadingObservation {
+    /// Unix seconds from the source response or log line.
+    pub sampled_at: u64,
+    /// True only when an HTTP cached reading is served during a real
+    /// post-failure cool-off, never for the ordinary minimum-interval cache.
+    pub held_after_failure: bool,
+}
+
 /// One provider's snapshot in a provider-agnostic shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderReading {
@@ -388,6 +405,9 @@ pub struct ProviderReading {
     pub tag: Option<String>,
     /// Account email (shown faint), if known.
     pub account: Option<String>,
+    /// Source timestamp for the quota figures. A missing observation is not
+    /// silently promoted to "live" by the UI.
+    pub observation: Option<ReadingObservation>,
     /// Quota windows; empty when `error` is set.
     pub windows: Vec<Window>,
     /// The provider's statement about the quota itself, when it makes one.
@@ -461,6 +481,7 @@ impl ProviderReading {
     /// halves.
     pub fn fail(&mut self, message: impl Into<String>) {
         self.error = Some(message.into());
+        self.observation = None;
         self.windows.clear();
         self.quota_status = None;
         self.balances.clear();
@@ -499,6 +520,7 @@ mod tests {
             short: "Ts".into(),
             tag: None,
             account: None,
+            observation: None,
             windows,
             balances: Vec::new(),
             error: None,
@@ -525,6 +547,19 @@ mod tests {
         let empty = reading(Vec::new());
         assert_eq!(empty.primary_window(), None);
         assert_eq!(empty.secondary_window(), None);
+    }
+
+    #[test]
+    fn failed_reading_drops_its_observation_with_its_quota_claims() {
+        let mut r = reading(vec![win("5H", Role::Primary)]);
+        r.observation = Some(ReadingObservation {
+            sampled_at: 1_800_000_000,
+            held_after_failure: false,
+        });
+
+        r.fail("network unavailable");
+
+        assert_eq!(r.observation, None);
     }
 
     fn balance(label: &str) -> Balance {

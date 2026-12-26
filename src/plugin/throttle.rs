@@ -105,6 +105,11 @@ pub enum Decision {
     /// reading itself, once it is back on its own thread and the lock is no
     /// longer held.
     Serve(Arc<ProviderReading>),
+    /// Don't: hand back the last successful reading while a transient
+    /// failure is still in effect. The engine keeps the original observation
+    /// timestamp and marks this particular clone stale for presentation;
+    /// terminal auth failures clear the cache instead of reaching here.
+    ServeAfterFailure(Arc<ProviderReading>),
     /// Don't: there is nothing to show, only this error.
     Blocked(String),
 }
@@ -179,9 +184,12 @@ impl State {
 
     /// What to show while a request is being held back: the last good reading
     /// if there is one — it still describes the last thing the provider said,
-    /// and the row keeps its own countdown — else whatever went wrong.
+    /// and the row keeps its own countdown — else whatever went wrong. A
+    /// cache held after a transient failure is distinguished from a normal
+    /// min-interval serve so the caller can show it as last-known data.
     fn hold(&self) -> Decision {
         match &self.cached {
+            Some(reading) if self.failures > 0 => Decision::ServeAfterFailure(reading.clone()),
             Some(reading) => Decision::Serve(reading.clone()),
             None => Decision::Blocked(
                 self.last_error
@@ -426,6 +434,7 @@ mod tests {
             short: "Cx".to_string(),
             tag: Some("PRO".to_string()),
             account: Some("you@example.com".to_string()),
+            observation: None,
             balances: Vec::new(),
             windows: vec![crate::model::Window {
                 key: "codex-wk:".to_string(),
@@ -445,7 +454,9 @@ mod tests {
 
     fn served(decision: &Decision) -> Option<&ProviderReading> {
         match decision {
-            Decision::Serve(reading) => Some(reading.as_ref()),
+            Decision::Serve(reading) | Decision::ServeAfterFailure(reading) => {
+                Some(reading.as_ref())
+            }
             _ => None,
         }
     }
@@ -625,7 +636,7 @@ mod tests {
         assert!(
             matches!(
                 state.decide(t0 + Duration::from_secs(6), short),
-                Decision::Serve(_)
+                Decision::ServeAfterFailure(_)
             ),
             "the 55s floor outlives a 5s cool-off"
         );
@@ -673,6 +684,30 @@ mod tests {
             served(&decision).and_then(|r| r.windows[0].used_percent),
             Some(69.0)
         );
+    }
+
+    #[test]
+    fn a_backoff_marks_the_cached_reading_as_held_after_failure() {
+        let t0 = Instant::now();
+        let mut state = State::default();
+        state.attempt(t0);
+        state.success(reading(69.0));
+
+        assert!(matches!(
+            state.decide(t0 + Duration::from_secs(1), limits()),
+            Decision::Serve(_),
+        ));
+
+        state.failure(
+            t0 + Duration::from_secs(60),
+            "network error",
+            false,
+            limits(),
+        );
+        assert!(matches!(
+            state.decide(t0 + Duration::from_secs(61), limits()),
+            Decision::ServeAfterFailure(_),
+        ));
     }
 
     #[test]
@@ -1260,7 +1295,7 @@ mod tests {
                             owed_a_fetch = false;
                             in_flight.push(fingerprint_now);
                         }
-                        Decision::Serve(served) => {
+                        Decision::Serve(served) | Decision::ServeAfterFailure(served) => {
                             trail.push(format!("{at}s: asked -> served from cache"));
                             if owed_a_fetch {
                                 return Err(fail(
