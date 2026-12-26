@@ -251,7 +251,11 @@ impl HistoryExtractor for CodexExtractor {
         for raw in buf.split(|&b| b == b'\n') {
             let line_start = offset_in_buf;
             offset_in_buf += raw.len() as u64 + 1;
-            if raw.is_empty() || raw.len() > MAX_LINE_BYTES {
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() > MAX_LINE_BYTES {
+                out.skipped_unparsed += 1;
                 continue;
             }
             let line: Line = match serde_json::from_slice(raw) {
@@ -442,6 +446,24 @@ mod tests {
         assert_eq!(r.dedup_key, format!("{}:2", p.to_string_lossy()));
         assert!(!r.dedup_key.starts_with(':'));
         assert_eq!(r.session_id, "renamed-日本語");
+    }
+
+    #[test]
+    fn oversized_nonempty_lines_count_as_drift_while_empty_lines_stay_silent() {
+        let tmp = TmpDir::new("codex-oversized");
+        let p = tmp.write(
+            "r.jsonl",
+            &format!(
+                "{}\n\n{}\n",
+                "x".repeat(MAX_LINE_BYTES + 1),
+                token_count(1, 100, 40, 30)
+            ),
+        );
+        let ex = CodexExtractor
+            .extract(&p, tmp.as_ref(), &mut fresh(), u64::MAX, later())
+            .unwrap();
+        assert_eq!(ex.records.len(), 1);
+        assert_eq!(ex.skipped_unparsed, 1);
     }
 
     #[test]

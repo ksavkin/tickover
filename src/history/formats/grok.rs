@@ -122,7 +122,11 @@ impl HistoryExtractor for GrokExtractor {
         for raw in buf.split(|&b| b == b'\n') {
             let line_start = offset_in_buf;
             offset_in_buf += raw.len() as u64 + 1;
-            if raw.is_empty() || raw.len() > MAX_LINE_BYTES {
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() > MAX_LINE_BYTES {
+                out.skipped_unparsed += 1;
                 continue;
             }
             let Ok(line) = serde_json::from_slice::<Line>(raw) else {
@@ -287,6 +291,23 @@ mod tests {
         assert_eq!(ex.records.len(), 1);
         let r = &ex.records[0];
         assert_eq!((r.output, r.thinking), (0, 50));
+    }
+
+    #[test]
+    fn oversized_nonempty_lines_count_as_drift_while_empty_lines_stay_silent() {
+        let tmp = TmpDir::new("grok-oversized");
+        let p = tmp.write(
+            "unified.jsonl",
+            &format!(
+                "{}\n\n{{\"ts\":\"2026-09-22T10:00:00.000Z\",\"sid\":\"s1\",\"msg\":\"shell.turn.inference_done\",\"ctx\":{{\"loop_index\":1,\"prompt_tokens\":100,\"completion_tokens\":20}}}}\n",
+                "x".repeat(MAX_LINE_BYTES + 1)
+            ),
+        );
+        let ex = GrokExtractor
+            .extract(&p, tmp.as_ref(), &mut fresh(), u64::MAX, later())
+            .unwrap();
+        assert_eq!(ex.records.len(), 1);
+        assert_eq!(ex.skipped_unparsed, 1);
     }
 
     #[test]

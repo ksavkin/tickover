@@ -30,9 +30,10 @@ pub struct Extraction {
     /// a byte to compare. Only ever advances on success.
     pub cursor: u64,
     /// The `[lo, hi)` range these records were aggregated from — defaults
-    /// to the byte range read (`resume_from..cursor`). A format whose
-    /// cursor isn't byte-linear (SQLite's row watermark) reports its own
-    /// monotonic span so re-emitted records supersede correctly.
+    /// to the byte range read (`resume_from..cursor`). `None` therefore
+    /// identifies a byte-linear JSONL extraction. A format whose cursor
+    /// isn't byte-linear (SQLite's row watermark) reports `Some` with its
+    /// own monotonic span so re-emitted records supersede correctly.
     pub range: Option<(u64, u64)>,
     /// Lines/records that looked like they should carry usage but did not
     /// parse — the format-drift observability counter.

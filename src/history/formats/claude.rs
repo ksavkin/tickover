@@ -142,7 +142,11 @@ impl HistoryExtractor for ClaudeExtractor {
         for raw in buf.split(|&b| b == b'\n') {
             let line_start = resume_from + offset_in_buf;
             offset_in_buf += raw.len() as u64 + 1;
-            if raw.is_empty() || raw.len() > MAX_LINE_BYTES {
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.len() > MAX_LINE_BYTES {
+                out.skipped_unparsed += 1;
                 continue;
             }
             let line: Line = match serde_json::from_slice(raw) {
@@ -278,6 +282,24 @@ mod tests {
             .unwrap();
         assert_eq!(second.records.len(), 1);
         assert_eq!(second.records[0].dedup_key, "m2");
+    }
+
+    #[test]
+    fn oversized_nonempty_lines_count_as_drift_while_empty_lines_stay_silent() {
+        let tmp = TmpDir::new("claude-oversized");
+        let p = tmp.write(
+            "t.jsonl",
+            &format!(
+                "{}\n\n{}\n",
+                "x".repeat(MAX_LINE_BYTES + 1),
+                line("m1", 1, 2, false)
+            ),
+        );
+        let ex = ClaudeExtractor
+            .extract(&p, tmp.as_ref(), &mut fresh(), u64::MAX, later())
+            .unwrap();
+        assert_eq!(ex.records.len(), 1);
+        assert_eq!(ex.skipped_unparsed, 1);
     }
 
     #[test]

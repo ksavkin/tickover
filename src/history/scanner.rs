@@ -6,8 +6,10 @@
 //! is resumable instead of bounded. Each file's
 //! [`FileState`](crate::history::store::FileState) remembers
 //! how far it was consumed (`cursor`), and a scan only ever reads forward
-//! of it. The wall-clock budget stops a pass partway (`partial`), and the
-//! next pass resumes where the last one stopped rather than starting over.
+//! of it. The wall-clock budget and per-file byte cap stop a pass partway
+//! (`partial`), and the next pass resumes where the last one stopped rather
+//! than starting over. The byte cap prevents one giant transcript from
+//! monopolising a tick while still making its forward progress observable.
 //!
 //! Two correctness rules hold for every format:
 //!
@@ -69,8 +71,10 @@ pub struct ScanOutcome {
     /// zero with no visible cause: it never contributes to `records`,
     /// never counts against `skipped_unparsed`, and never sets `partial`.
     pub claimed_by_another: usize,
-    /// `true` when the wall-clock budget stopped the pass early — the
-    /// caller should schedule another pass soon, not treat this as done.
+    /// `true` when the wall-clock budget stopped the pass early, or a
+    /// byte-linear JSONL extraction consumed its per-file cap and advanced
+    /// without reaching EOF. The caller should schedule another pass soon,
+    /// not treat either case as done.
     pub partial: bool,
 }
 
@@ -517,6 +521,22 @@ pub fn scan_root(
         for k in &touches {
             store.touch_globally(k);
         }
+        // A capped byte-linear JSONL read can advance well before the
+        // wall-clock deadline. It still needs another pass: without this
+        // signal a cold static transcript larger than the cap is left with
+        // an unconsumed tail until some unrelated filesystem change wakes
+        // it. This is deliberately post-append and post-cursor-advance;
+        // failed writes and torn lines make no durable progress. `range`
+        // is the semantic boundary: `None` means the extractor's cursor is
+        // byte-linear JSONL, while an explicit range belongs to a source
+        // with its own non-byte cursor (such as SQLite).
+        if extraction.range.is_none()
+            && !extraction.complete
+            && extraction.cursor > resume_from
+            && sig.size.saturating_sub(resume_from) > PER_FILE_BYTE_CAP
+        {
+            outcome.partial = true;
+        }
     }
     outcome
 }
@@ -654,6 +674,91 @@ mod tests {
         }
     }
 
+    /// A byte-linear JSONL-shaped source that takes exactly two capped
+    /// passes. The second slice re-emits the first id to prove the stored
+    /// ring still dedups across a reopen.
+    struct LinearCapStub;
+    impl HistoryExtractor for LinearCapStub {
+        fn extract(
+            &self,
+            _path: &Path,
+            _root: &Path,
+            st: &mut FileState,
+            byte_cap: u64,
+            _deadline: Instant,
+        ) -> io::Result<Extraction> {
+            let cursor = st.cursor.saturating_add(byte_cap).min(st.size);
+            let record = |key: &str, input: u64| UsageRecord {
+                ts: chrono::Utc::now(),
+                provider: String::new(),
+                project: "p".into(),
+                session_id: "s".into(),
+                model: "m".into(),
+                input,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                thinking: 0,
+                dedup_key: key.into(),
+            };
+            Ok(Extraction {
+                records: if st.cursor == 0 {
+                    vec![record("first", 10)]
+                } else {
+                    vec![record("first", 10), record("second", 20)]
+                },
+                cursor,
+                complete: cursor == st.size,
+                // `None` is the extractor contract for a byte-linear
+                // JSONL range; the scanner derives its range from cursor.
+                range: None,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// An incomplete byte-linear extraction used to pin the strict cap
+    /// boundary independently of whether a real reader observes EOF.
+    struct IncompleteLinearStub;
+    impl HistoryExtractor for IncompleteLinearStub {
+        fn extract(
+            &self,
+            _path: &Path,
+            _root: &Path,
+            st: &mut FileState,
+            byte_cap: u64,
+            _deadline: Instant,
+        ) -> io::Result<Extraction> {
+            Ok(Extraction {
+                cursor: st.cursor.saturating_add(byte_cap).min(st.size),
+                complete: false,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// An extractor whose cursor is not a JSONL byte offset. Its explicit
+    /// range is the semantic gate that excludes it from the per-file byte
+    /// budget follow-up signal.
+    struct NonLinearStub;
+    impl HistoryExtractor for NonLinearStub {
+        fn extract(
+            &self,
+            _path: &Path,
+            _root: &Path,
+            st: &mut FileState,
+            byte_cap: u64,
+            _deadline: Instant,
+        ) -> io::Result<Extraction> {
+            Ok(Extraction {
+                cursor: st.cursor.saturating_add(byte_cap).min(st.size),
+                range: Some((0, 1)),
+                complete: false,
+                ..Default::default()
+            })
+        }
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "tickover-scan-{tag}-{}-{:?}",
@@ -701,6 +806,107 @@ mod tests {
         scan_root(&mut store, "agy", &root, "*.db", &ex, far, &only("agy"));
         scan_root(&mut store, "agy", &root, "*.db", &ex, far, &only("agy"));
         assert_eq!(ex.calls.load(Ordering::SeqCst), 3);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capped_linear_jsonl_pass_requests_a_follow_up_and_dedups_after_reopen() {
+        let root = tmpdir("capped-linear-root");
+        let dir = tmpdir("capped-linear-store");
+        let file = root.join("t.jsonl");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(PER_FILE_BYTE_CAP + 1)
+            .unwrap();
+        let mut store = HistoryStore::open(&dir).unwrap();
+        let far = Instant::now() + Duration::from_secs(30);
+
+        let first = scan_root(
+            &mut store,
+            "p",
+            &root,
+            "*.jsonl",
+            &LinearCapStub,
+            far,
+            &only("p"),
+        );
+        assert!(first.partial, "a capped byte-linear pass must be resumed");
+        assert_eq!(store.file_state(&file).unwrap().cursor, PER_FILE_BYTE_CAP);
+
+        let second = scan_root(
+            &mut store,
+            "p",
+            &root,
+            "*.jsonl",
+            &LinearCapStub,
+            far,
+            &only("p"),
+        );
+        assert!(!second.partial, "the finishing slice reaches EOF");
+        store.commit().unwrap();
+        let reopened = HistoryStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.live_days().map(|d| d.input).sum::<u64>(),
+            30,
+            "the repeated first id is deduped while the second id remains"
+        );
+        assert_eq!(reopened.live_days().map(|d| d.messages).sum::<u32>(), 2);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exactly_capped_linear_pass_does_not_request_a_follow_up() {
+        let root = tmpdir("exact-cap-root");
+        let dir = tmpdir("exact-cap-store");
+        let file = root.join("t.jsonl");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(PER_FILE_BYTE_CAP)
+            .unwrap();
+        let mut store = HistoryStore::open(&dir).unwrap();
+
+        let outcome = scan_root(
+            &mut store,
+            "p",
+            &root,
+            "*.jsonl",
+            &IncompleteLinearStub,
+            Instant::now() + Duration::from_secs(30),
+            &only("p"),
+        );
+        assert!(
+            !outcome.partial,
+            "the strict budget test is remaining bytes > cap, not >= cap"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_non_linear_incomplete_extraction_does_not_spend_the_jsonl_budget_signal() {
+        let root = tmpdir("nonlinear-root");
+        let dir = tmpdir("nonlinear-store");
+        fs::File::create(root.join("t.db"))
+            .unwrap()
+            .set_len(PER_FILE_BYTE_CAP + 1)
+            .unwrap();
+        let mut store = HistoryStore::open(&dir).unwrap();
+
+        let outcome = scan_root(
+            &mut store,
+            "p",
+            &root,
+            "*.db",
+            &NonLinearStub,
+            Instant::now() + Duration::from_secs(30),
+            &only("p"),
+        );
+        assert!(
+            !outcome.partial,
+            "an explicit non-byte range is not a JSONL cap follow-up"
+        );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -989,14 +1195,17 @@ mod tests {
         // that survived a failed append would eat the re-emission.
         let root = tmpdir("fail-root");
         let dir = tmpdir("fail-store");
-        fs::write(root.join("t.jsonl"), claude_line("m1", 100, 10) + "\n").unwrap();
+        fs::File::create(root.join("t.jsonl"))
+            .unwrap()
+            .set_len(PER_FILE_BYTE_CAP + 1)
+            .unwrap();
         let mut store = HistoryStore::open(&dir).unwrap();
-        let ex = crate::history::formats::claude::ClaudeExtractor;
+        let ex = LinearCapStub;
         let far = Instant::now() + Duration::from_secs(30);
 
         // Poison the sink: a directory where the file must be.
         fs::create_dir(dir.join("days.jsonl")).unwrap();
-        scan_root(
+        let outcome = scan_root(
             &mut store,
             "claude",
             &root,
@@ -1005,10 +1214,14 @@ mod tests {
             far,
             &only("claude"),
         );
+        assert!(
+            !outcome.partial,
+            "an append failure must not request a follow-up it did not commit"
+        );
         let key = root.join("t.jsonl").to_string_lossy().into_owned();
         let st = store.file_state(Path::new(&key)).unwrap();
         assert_eq!(st.cursor, 0, "a failed append must not move the cursor");
-        assert!(!st.seen("m1"), "the ring must not mark a lost record");
+        assert!(!st.seen("first"), "the ring must not mark a lost record");
 
         fs::remove_dir(dir.join("days.jsonl")).unwrap();
         scan_root(
@@ -1022,7 +1235,7 @@ mod tests {
         );
         store.commit().unwrap();
         let live: Vec<_> = store.live_days().cloned().collect();
-        assert_eq!(live.iter().map(|d| d.input).sum::<u64>(), 100);
+        assert_eq!(live.iter().map(|d| d.input).sum::<u64>(), 10);
         assert_eq!(live.iter().map(|d| d.messages).sum::<u32>(), 1);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
@@ -1266,6 +1479,24 @@ mod tests {
         assert!(
             live.iter().all(|d| !d.full),
             "a torn tail must not seal coverage"
+        );
+
+        // Re-reading the still-torn tail makes no cursor progress. It must
+        // not request a cap follow-up forever just because the file is open.
+        let stalled = scan_root(
+            &mut store,
+            "claude",
+            &root,
+            "*.jsonl",
+            &ex,
+            far,
+            &only("claude"),
+        );
+        assert!(!stalled.partial, "a torn tail is not capped progress");
+        assert_eq!(
+            store.file_state(&root.join("t.jsonl")).unwrap().cursor,
+            first.len() as u64 + 1,
+            "the completed first line, including its newline, remains the cursor"
         );
 
         // The writer finishes the line: the next pass reads it and seals.
