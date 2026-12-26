@@ -46,6 +46,25 @@
     var priced = c.priced || (!hasTokens && c.empty_priced);
     return { cost: priced ? c.cost : null, partial: priced && c.partial };
   }
+  function groupedCost(entries) {
+    var hasTokens = false, pricedUsage = false, emptyPrice = false, cost = 0, partial = false;
+    entries.forEach(function (entry) {
+      if (entry.tokens > 0) {
+        hasTokens = true;
+        if (entry.cost !== null) {
+          cost += entry.cost;
+          pricedUsage = true;
+          if (entry.partial) partial = true;
+        } else {
+          partial = true;
+        }
+      } else if (entry.cost !== null) {
+        emptyPrice = true;
+      }
+    });
+    var priced = pricedUsage || (!hasTokens && emptyPrice);
+    return { cost: priced ? cost : null, partial: priced && partial };
+  }
   function ranked(map, name) {
     return Object.keys(map)
       .map(function (k) { return [name(k), map[k]]; })
@@ -368,9 +387,12 @@
   }
   function chartValues(a, metric, group, weekly, keys) {
     var buckets = {}, totals = {}, unpriced = {}, known = {}, available = metric !== "cost", partial = false;
-    // Grouping must not let an empty priced model bypass usage elsewhere.
-    var hasTokens = a.total ? sum(a.total) > 0 : undefined;
-    keys.forEach(function (k) { buckets[k] = {}; });
+    var bucketHasTokens = {};
+    keys.forEach(function (k) { buckets[k] = {}; bucketHasTokens[k] = false; });
+    Object.keys(a.daily_series).forEach(function (day) {
+      var bk = weekly ? monday(day) : day;
+      if (buckets[bk] && a.daily_series[day].tokens > 0) bucketHasTokens[bk] = true;
+    });
     Object.keys(a.daily_series).forEach(function (day) {
       var bk = weekly ? monday(day) : day;
       if (!buckets[bk]) return;
@@ -379,7 +401,7 @@
       Object.keys(src).forEach(function (item) {
         var entry = src[item], val = entry.tokens;
         if (metric === "cost") {
-          var entryCost = costOf(entry.box, hasTokens);
+          var entryCost = costOf(entry.box, bucketHasTokens[bk]);
           if (entryCost.cost === null) {
             if (entry.tokens > 0) {
               partial = true;
@@ -412,7 +434,7 @@
     fmtSpan: fmtSpan, fmtDay: fmtDay, fmtActiveDays: fmtActiveDays,
     metricValue: metricValue, metricText: metricText, fmtDelta: fmtDelta,
     countLabel: countLabel, chartNote: chartNote, chartTip: chartTip, chartValues: chartValues,
-    toggleTheme: toggleTheme
+    groupedCost: groupedCost, toggleTheme: toggleTheme
   };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
@@ -779,15 +801,12 @@
       return pRow(p[0], sum(p[1]), a.project_costs[p[0]] || { cost: null, partial: false }, false, true);
     }).join("");
     if (user.length > 10) {
-      var restTok = 0, restCost = 0, restPriced = false, restPartial = false;
-      user.slice(10).forEach(function (p) {
-        var t = sum(p[1]);
-        restTok += t;
+      var rest = user.slice(10).map(function (p) {
         var c = a.project_costs[p[0]];
-        if (c && c.cost !== null) { restCost += c.cost; restPriced = true; if (c.partial) restPartial = true; }
-        else if (t > 0) restPartial = true;
+        return { tokens: sum(p[1]), cost: c ? c.cost : null, partial: c ? c.partial : false };
       });
-      html += pRow((user.length - 10) + " others", restTok, { cost: restPriced ? restCost : null, partial: restPriced && restPartial }, true, false);
+      var restTok = rest.reduce(function (total, entry) { return total + entry.tokens; }, 0);
+      html += pRow((user.length - 10) + " others", restTok, groupedCost(rest), true, false);
     }
     fill("p-rows", html);
     var pingEl = document.getElementById("p-ping");

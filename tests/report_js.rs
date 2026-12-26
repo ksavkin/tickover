@@ -859,6 +859,159 @@ fn cost_chart_keeps_known_prices_without_fabricating_unpriced_zeroes() {
 }
 
 #[test]
+fn grouped_project_cost_requires_priced_token_usage() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("grouped-project-cost");
+    let store = store_of(&dir, &history());
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"(() => {
+          var projects = [];
+          for (var i = 0; i < 10; i++) {
+            projects.push({ tokens: 1000, cost: i + 1, partial: false });
+          }
+          projects.push({ tokens: 0, messages: 1, cost: 0, partial: false });
+          projects.push({ tokens: 6500, cost: null, partial: false });
+          return {
+            others: r.groupedCost(projects.slice(10)),
+            zeroRate: r.groupedCost([
+              { tokens: 1, cost: 0, partial: false },
+              { tokens: 6500, cost: null, partial: false }
+            ]),
+            allEmpty: r.groupedCost([
+              { tokens: 0, messages: 1, cost: 0, partial: false },
+              { tokens: 0, cost: null, partial: false }
+            ])
+          };
+        })()"#,
+    );
+    assert_eq!(out["others"], json!({ "cost": null, "partial": false }));
+    assert_eq!(out["zeroRate"], json!({ "cost": 0, "partial": true }));
+    assert_eq!(out["allEmpty"], json!({ "cost": 0, "partial": false }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cost_chart_scopes_empty_prices_to_each_bucket() {
+    if !node_or_skip() {
+        return;
+    }
+    let dir = tmpdir("cost-chart-bucket-price-scope");
+    let store = store_of(&dir, &history());
+    let data = payload(&store, &stats(&store), true);
+    let out = run_node(
+        &dir,
+        &data,
+        r#"(() => {
+          function emptyPrice() {
+            return {
+              tokens: 0, messages: 1,
+              box: { cost: 0, priced: false, partial: false, has_tokens: false, empty_priced: true }
+            };
+          }
+          function unpricedUsage() {
+            return {
+              tokens: 6500, messages: 1,
+              box: { cost: 0, priced: false, partial: true, has_tokens: true, empty_priced: false }
+            };
+          }
+          function day(entry) {
+            return {
+              tokens: entry.tokens, messages: entry.messages,
+              by_provider: { p: entry }, by_project: { project: entry }, by_model: { model: entry }
+            };
+          }
+          function compact(daily, weekly, keys) {
+            var a = {
+              total: { input: 6500, output: 0, cache_read: 0, cache_write: 0, thinking: 0 },
+              daily_series: daily
+            };
+            return ["provider", "project", "model"].map(function (group) {
+              var item = { provider: "p", project: "project", model: "model" }[group];
+              var values = r.chartValues(a, "cost", group, weekly, keys);
+              return {
+                available: values.available, partial: values.partial,
+                buckets: keys.map(function (key) {
+                  return {
+                    cost: Object.prototype.hasOwnProperty.call(values.buckets[key], item)
+                      ? values.buckets[key][item] : null,
+                    known: !!values.known[key], unpriced: !!values.unpriced[key]
+                  };
+                })
+              };
+            });
+          }
+          var separate = {
+            "2026-09-07": day(emptyPrice()),
+            "2026-09-14": day(unpricedUsage())
+          };
+          var sameWeek = {
+            "2026-09-21": day(emptyPrice()),
+            "2026-09-22": day(unpricedUsage())
+          };
+          return {
+            daily: compact(separate, false, ["2026-09-07", "2026-09-14"]),
+            weeklySeparate: compact(separate, true, ["2026-09-07", "2026-09-14"]),
+            weeklySame: compact(sameWeek, true, ["2026-09-21"])
+          };
+        })()"#,
+    );
+    let separate = json!([
+        {
+            "available": true,
+            "partial": true,
+            "buckets": [
+                { "cost": 0, "known": true, "unpriced": false },
+                { "cost": null, "known": false, "unpriced": true }
+            ]
+        },
+        {
+            "available": true,
+            "partial": true,
+            "buckets": [
+                { "cost": 0, "known": true, "unpriced": false },
+                { "cost": null, "known": false, "unpriced": true }
+            ]
+        },
+        {
+            "available": true,
+            "partial": true,
+            "buckets": [
+                { "cost": 0, "known": true, "unpriced": false },
+                { "cost": null, "known": false, "unpriced": true }
+            ]
+        }
+    ]);
+    assert_eq!(out["daily"], separate);
+    assert_eq!(out["weeklySeparate"], separate);
+    assert_eq!(
+        out["weeklySame"],
+        json!([
+            {
+                "available": false,
+                "partial": false,
+                "buckets": [{ "cost": null, "known": false, "unpriced": true }]
+            },
+            {
+                "available": false,
+                "partial": false,
+                "buckets": [{ "cost": null, "known": false, "unpriced": true }]
+            },
+            {
+                "available": false,
+                "partial": false,
+                "buckets": [{ "cost": null, "known": false, "unpriced": true }]
+            }
+        ])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn theme_toggle_inverts_the_effective_system_theme_on_its_first_click() {
     if !node_or_skip() {
         return;
