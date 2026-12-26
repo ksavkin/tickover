@@ -403,13 +403,6 @@ component ProviderCard inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
         }
-        if data.freshness != "" : Text {
-            text: data.freshness;
-            font-size: 9.5px;
-            color: data.stale ? Theme.warn : Theme.text-faint;
-            vertical-alignment: center;
-            overflow: elide;
-        }
         Rectangle { horizontal-stretch: 1; min-width: 6px; }
         VerticalLayout {
             alignment: center;
@@ -421,6 +414,20 @@ component ProviderCard inherits VerticalLayout {
                 drop-shadow-color: data.stale ? Theme.warn.with-alpha(0.5) : (data.live ? Theme.accent.with-alpha(0.5) : transparent);
                 drop-shadow-blur: 5px;
             }
+        }
+    }
+
+    // Source age gets its own full-width line: tags and an account label are
+    // intentionally allowed to compete in the compact header, but the stale
+    // explanation must remain readable rather than eliding beside them.
+    if data.freshness != "" : HorizontalLayout {
+        padding-top: 1px;
+        Text {
+            text: data.freshness;
+            font-size: 9.5px;
+            color: data.stale ? Theme.warn : Theme.text-faint;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
         }
     }
 

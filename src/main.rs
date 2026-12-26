@@ -5885,7 +5885,7 @@ fn header_status(
 
 /// A reading's display-time truth: current enough to call LIVE, known to be
 /// old, or carrying figures whose source time cannot be trusted.  This stays
-/// separate from [`ReadingObservation`]: the model stores the source fact;
+/// separate from [`tickover::model::ReadingObservation`]: the model stores the source fact;
 /// this UI policy combines it with the manifest's fetch cadence and the
 /// render clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
