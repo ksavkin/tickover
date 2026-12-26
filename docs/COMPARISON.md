@@ -1,41 +1,38 @@
-# Compared with the neighbours
+# Quota monitor comparison
 
-There are a dozen or so menu-bar meters for these quotas. Four of the
-better-documented ones, side by side with Tickover. Every cell comes from
-that project's README as read on 2 September 2026; `?` means the README
-does not say, and everything here will drift — these projects ship weekly.
-Corrections welcome.
+Snapshot: **26 December 2026**. The competitor notes below come from the
+pinned README revisions linked in each row; Tickover's notes come from the
+current [README](../README.md). This is a task-focused snapshot, not an
+exhaustive feature matrix.
 
-| | **Tickover** | [CodexBar](https://github.com/steipete/CodexBar) | [ClaudeBar](https://github.com/tddworks/ClaudeBar) | [usage](https://github.com/aqua5230/usage) | [AI Usage](https://github.com/burakgon/ai-usage-menubar) |
-|---|---|---|---|---|---|
-| Starts the next window for you (pre-warm) | yes — per provider, off by default | — | — | — | — |
-| Platforms | macOS, Windows — one codebase | macOS 14+ (Windows is a separate project; Linux via community ports) | macOS 15+ | macOS 12+, Windows 10/11 | macOS 26+ |
-| Built with | Rust + Slint, about 11 MB on Apple silicon | Swift | Swift 6.2 | Python | Swift 6 / SwiftUI |
-| Providers shipped | 5 | 68+ | 13 | 4 | 7 |
-| Where a quota comes from | the provider's usage API, with the login your CLI holds; host pinned per manifest | provider configs, local logs, browser cookies (opt-in) | probes the CLIs; APIs; browser cookies for one | local log files (Claude, Codex); Google's endpoint (Antigravity) | first-party endpoints with existing credentials |
-| Adding a provider | a TOML file, no rebuild | ? | a Swift probe | ? | ? |
-| Cost / token accounting | API-equivalent at list prices, on by default, not a bill | spend charts, dashboards | ? | cost reports, burn rate | ? |
-| Notifications | none | incident badges | system notifications | service-status alerts | ? |
-| Install | zip from Releases, or build from source | Homebrew, releases, AUR | Homebrew, signed DMG | Homebrew, `uvx`, Windows binary | signed DMG |
-| Signed release | not yet | ? | yes | yes (SignPath) | yes |
-| License | MIT or Apache-2.0 | MIT | MIT | AGPL-3.0 | MIT |
+## Facts from the cited READMEs
 
-The first row is the one this project exists for. Nobody else's README
-describes starting a window automatically; people do it by hand with a cron
-job or a scheduled routine that fires a prompt at a fixed hour. Tickover
-does it on the condition that matters — the window is empty — for every
-provider whose manifest declares a ping, and never more than once per
-window.
+| Project | Documented capabilities |
+|---|---|
+| [Tickover](../README.md) | Rust + Slint for macOS and Windows. Providers are declarative TOML files. Opt-in conditional pings can target a provider or named windows and run when a reset window is empty. The meter includes projections, local token history, offline reports with masking, and a tray that shows the first two providers by order. No notifications. |
+| [CodexBar](https://github.com/steipete/CodexBar/blob/4fe80b9893462a85ea3a472f76afdcba2d913a27/README.md) | macOS 14+ menu-bar app with merged icons and highest-usage auto-selection. It records quota burndown and compares it with an even-use guide, including capture time; provider incident badges and optional quota notifications are documented. |
+| [ClaudeBar](https://github.com/tddworks/ClaudeBar/blob/e27f09fcf027ce5b9e62a18e46bb55a56a90d359/README.md) | macOS menu-bar app that forecasts whether quota lasts to reset, supports up to three menu providers, and documents pace-aware colors plus High Contrast. |
+| [usage](https://github.com/aqua5230/usage/blob/950b8cbae3e5bd6b29b165e82450ec335f913873/README.md) | macOS 12+ and Windows 10/11. Its README says the auto-start 5-hour timer is opt-in and sends a tiny message to start the next window. Notifications include adjustable thresholds and recovery. Four or more cards switch to compact layout; offline HTML/CSV/PNG exports can mask data. |
+| [AI Usage](https://github.com/burakgon/ai-usage-menubar/blob/8bb56860c05fddb0200d60d2e9c43ef33b3e67a2/README.md) | Mac menu-bar app. Users choose visible limits and whether to show left or used; refresh failures leave readings visible but marked stale. It estimates session depletion and is read-only. |
 
-Where this project is behind: no installer or package-manager install, no
-signed release yet, no notifications, a dark-only panel, and five providers
-against thirteen or sixty-eight. Where it is not: a provider is a text file, both desktops ship
-from one tree, and the list of what leaves the machine fits in five lines
-([`../SECURITY.md`](../SECURITY.md)).
+## Task-focused takeaways for Tickover
 
-Also in the niche, not tabulated:
-[claude-codex-limits](https://github.com/ArrivaRUS/claude-codex-limits)
-(Claude + Codex, one Swift file),
-[ModelDeck](https://github.com/timharris707/modeldeck) (multi-account
-switching, noncommercial licence),
-[Usage4Claude](https://github.com/f-is-h/usage4claude) (browser-login auth).
+- **Keep a fresh window ready.** Make Tickover's condition-based, named-target
+  pings the headline distinction, while acknowledging that `usage` also
+  documents an opt-in auto-start timer. Keep the reset-and-empty rule and
+  one-ping-per-window behavior explicit.
+- **Know whether work will fit.** Keep projections and local history prominent.
+  CodexBar's captured burndown/even-use view, ClaudeBar's forecast and
+  pace-aware colors, and AI Usage's session-depletion estimate show useful
+  ways to present the same decision.
+- **Choose what reaches the tray.** Tickover's deterministic first-two-by-order
+  rule is simple and predictable. The neighboring apps document merged icons,
+  up-to-three-provider menus, compact cards, or selectable limits; a future
+  selection control would be a focused usability improvement.
+- **Review or share later.** Keep the local, offline report path and masking
+  easy to find. `usage` documents HTML, CSV, and PNG exports, which sets a
+  useful bar for future report work without changing Tickover's local-first
+  model.
+- **Stay quiet or be alerted.** Tickover documents no notifications. If that
+  changes, adjustable thresholds and recovery states are the clearest patterns
+  to evaluate; CodexBar and `usage` both document those controls.
