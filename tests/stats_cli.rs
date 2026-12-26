@@ -1,6 +1,6 @@
 //! Process-level regressions for `tickover stats`.
 
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "history"))]
 
 use std::fs;
 use std::path::PathBuf;
