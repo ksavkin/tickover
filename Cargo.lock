@@ -5524,8 +5524,6 @@ dependencies = [
 [[package]]
 name = "tray-icon"
 version = "0.22.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76b42a907631429634f9f57ef72f9e7aec3e12e74050636138acb3752ecb8df3"
 dependencies = [
  "crossbeam-channel",
  "dirs 6.0.0",

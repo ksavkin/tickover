@@ -178,3 +178,8 @@ strip = true
 # stripped macOS arm64 binary from 6,836,096 to 8,489,312 bytes, about 24%.
 # Losing the guards' recovery on every panic a background thread throws — not
 # just a rare one — is judged the worse failure mode of the two.
+
+[patch.crates-io]
+# Keep the published 0.22.2 dependency graph while backporting the macOS 27
+# status-item click fix; see vendor/tray-icon/README.md for provenance.
+tray-icon = { path = "vendor/tray-icon" }
