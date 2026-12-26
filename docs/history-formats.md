@@ -332,6 +332,19 @@ the same eight-tick loop that resumes a cold scan
 would otherwise pay a `stat` per tracked entry up to eight times over for
 no new answer.
 
+### Reading the `stats` scan output
+
+For JSONL histories, `tickover stats` gives each file a 32 MiB cap per pass.
+A large file continues on later passes, and the CLI makes up to 60
+passes before it stops. A normal torn tail is left alone until a newline
+arrives. In Claude, Codex and Grok, each nonempty JSONL segment over 4 MiB
+increments `skipped_unparsed`. One exceptionally long physical line can span
+several read buffers, so this is not an exact message count. In JSON,
+`scan.partial` means there may be more work. The `daily` array covers 30
+inclusive local dates and is sparse, so missing dates have no entry regardless
+of the total. If commit fails, the command exits 1 with diagnostics and emits
+no success output or new report.
+
 Several edges are accepted rather than chased:
 
 - **A path claimed by one provider is invisible to a second, for as
