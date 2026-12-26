@@ -1300,11 +1300,8 @@ fn wire_plugin_manager_callbacks(app: &AppWindow, ctx: &Ctx) {
                     for (path, e) in &outcome.failed {
                         diag::line(format!("could not reset {}: {e}", path.display()));
                     }
-                    if !outcome.failed.is_empty() {
-                        show_alert(
-                            "Some plugins were not reset",
-                            "Some bundled manifests could not be restored. See the diagnostics log for details.",
-                        );
+                    if let Some((title, message)) = reset_plugins_failure_alert(&outcome) {
+                        show_alert(title, message);
                     }
                 }
                 Err(e) => {
@@ -3694,15 +3691,38 @@ fn confirm_remove_plugin(id: &str) -> bool {
 /// The template list is the source of truth for both what the dialog names
 /// and what [`seed::reseed_defaults`] can replace. Any unavailable dialog or
 /// unexpected answer means "Cancel".
-fn confirm_reset_plugins() -> bool {
+fn reset_plugins_prompt() -> String {
     let file_names = seed::DEFAULT_TEMPLATES
         .iter()
         .map(|(name, _)| *name)
         .collect::<Vec<_>>()
         .join(", ");
-    let prompt = format!(
-        "Reset bundled plugins?\\n\\nThis replaces local edits to {file_names}. Missing bundled files will be restored. Third-party plugins and settings stay unchanged."
-    );
+    format!(
+        "Reset bundled plugins?\n\nThis replaces local edits to {file_names}. Missing bundled files will be restored. Third-party plugins and settings stay unchanged."
+    )
+}
+
+fn reset_plugins_failure_alert(
+    outcome: &seed::SeedOutcome,
+) -> Option<(&'static str, &'static str)> {
+    if outcome.failed.is_empty() {
+        return None;
+    }
+    if outcome.written.is_empty() {
+        Some((
+            "Could not reset plugins",
+            "No bundled manifests were changed. See the diagnostics log for details.",
+        ))
+    } else {
+        Some((
+            "Some plugins were not reset",
+            "Some bundled manifests could not be restored. See the diagnostics log for details.",
+        ))
+    }
+}
+
+fn confirm_reset_plugins() -> bool {
+    let prompt = reset_plugins_prompt();
     #[cfg(target_os = "macos")]
     {
         let script = format!(
@@ -19812,6 +19832,64 @@ mod title_tests {
         assert!(!reset_plugins_confirmed(Some("Cancel")));
         assert!(!reset_plugins_confirmed(Some("Remove")));
         assert!(!reset_plugins_confirmed(None));
+    }
+
+    #[test]
+    fn reset_plugins_prompt_uses_a_paragraph_break_and_lists_bundled_files() {
+        let expected_file_names = seed::DEFAULT_TEMPLATES
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let prompt = reset_plugins_prompt();
+
+        assert!(
+            prompt.starts_with("Reset bundled plugins?\n\nThis replaces local edits to "),
+            "prompt: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains(r"\n"),
+            "the native dialog needs actual paragraph breaks: {prompt:?}"
+        );
+        assert!(prompt.contains(&expected_file_names), "prompt: {prompt:?}");
+    }
+
+    #[test]
+    fn reset_plugins_total_failure_says_no_bundled_manifest_changed() {
+        let outcome = seed::SeedOutcome {
+            written: Vec::new(),
+            failed: vec![(
+                std::path::PathBuf::from("codex.toml"),
+                std::io::Error::other("rename denied"),
+            )],
+        };
+
+        assert_eq!(
+            reset_plugins_failure_alert(&outcome),
+            Some((
+                "Could not reset plugins",
+                "No bundled manifests were changed. See the diagnostics log for details.",
+            ))
+        );
+    }
+
+    #[test]
+    fn reset_plugins_partial_failure_says_some_bundled_manifests_were_not_restored() {
+        let outcome = seed::SeedOutcome {
+            written: vec![std::path::PathBuf::from("claude.toml")],
+            failed: vec![(
+                std::path::PathBuf::from("codex.toml"),
+                std::io::Error::other("rename denied"),
+            )],
+        };
+
+        assert_eq!(
+            reset_plugins_failure_alert(&outcome),
+            Some((
+                "Some plugins were not reset",
+                "Some bundled manifests could not be restored. See the diagnostics log for details.",
+            ))
+        );
     }
 
     #[test]
