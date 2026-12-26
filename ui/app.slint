@@ -56,10 +56,10 @@ export struct WindowData {
     // projection — the window is closed, barely open, or nothing has been
     // spent yet, and nothing is drawn rather than invented); `proj-tone` is
     // 1 ok / 2 warn / 3 crit by the same severity ladder the fill uses;
-    // `burn-line` is the right-hand caption under the bar — "→ ~74%" on its
-    // own, "burn 41.2K/h → ~74%" once local history has a token figure to
-    // add, or "caps ~20:12" once the pace crosses 100% — "" when there is no
-    // projection at all.
+    // `burn-line` is the forecast caption below the reset line — "On pace ·
+    // ~74% at reset" on its own, the same status prefixed with a local burn
+    // rate, or an explicit "Est. empty" warning when the pace crosses 100%
+    // — "" when there is no projection at all.
     proj-pct: float,
     proj-tone: int,
     burn-line: string,
@@ -153,6 +153,8 @@ export struct ProviderData {
     tag: string,         // plan or surface: "PROLITE" / "CLI" / "Desktop"
     account: string,     // account email (faint), "" hides it
     live: bool,          // green status dot
+    stale: bool,         // amber dot: measured last-known reading
+    freshness: string,   // "Stale · 8m" / "Age unavailable" / ""
     status: ProviderStatus,
     message: string,     // empty / error / not-installed text
     windows: [WindowData],
@@ -401,6 +403,13 @@ component ProviderCard inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
         }
+        if data.freshness != "" : Text {
+            text: data.freshness;
+            font-size: 9.5px;
+            color: data.stale ? Theme.warn : Theme.text-faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
         Rectangle { horizontal-stretch: 1; min-width: 6px; }
         VerticalLayout {
             alignment: center;
@@ -408,8 +417,8 @@ component ProviderCard inherits VerticalLayout {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: data.live ? Theme.accent : Theme.text-faint;
-                drop-shadow-color: data.live ? Theme.accent.with-alpha(0.5) : transparent;
+                background: data.stale ? Theme.warn : (data.live ? Theme.accent : Theme.text-faint);
+                drop-shadow-color: data.stale ? Theme.warn.with-alpha(0.5) : (data.live ? Theme.accent.with-alpha(0.5) : transparent);
                 drop-shadow-blur: 5px;
             }
         }

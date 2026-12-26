@@ -105,19 +105,23 @@ burning 22 points ahead of the clock. The countdown is recomputed every
 second from the absolute reset time, so it survives sleep.
 
 A window that reports its own period also carries a **projection**: a
-hatched band reaching from the used fill to where the present pace lands by
-the reset. It is drawn from the clock alone — the used percentage times the
-period over the time elapsed — so a build without local history draws the
-same band. It stays away until the window has run for ten minutes or a tenth
-of its period, whichever is longer: a pace read off the first few minutes of
-a five-hour window is noise wearing a percentage sign. The caption at the
-right of the reset line names it — `→ ~63%` on its own,
-`burn 41.2K/h → ~63%` once local history has counted tokens for that window,
-and
-`caps ~18:40`, the clock time the pace crosses 100 % and never later than
-the reset itself, in place of both once it projects a full window. The band
-takes the bar's three colours on its own thresholds: mint, amber from 90 %
-projected, red once it projects a cap.
+hatched band reaching from the used fill to where the sampled pace lands by
+the reset. It is drawn from the used percentage times the period over the
+time elapsed when that reading was sampled, so it does not drift between
+refreshes; the current clock only counts down to a possible estimated empty
+point. A stale or timestamp-less reading draws no projection. The band stays
+away until the window had run for ten minutes or a tenth of its period when
+sampled, whichever is longer: a pace read off the first few minutes of a
+five-hour window is noise wearing a percentage sign.
+
+The forecast has its own line below the reset clock, so a dated weekly reset
+and a long estimate do not crowd each other. It says `On pace · ~63% at
+reset`, `Near cap · ~93% at reset`, or `Est. empty in 38m · 34m before
+reset`; an elapsed estimate instead says `Estimate passed · refresh to
+update`, never that the provider has already exhausted the quota. Local
+history can prefix the same forecast with `burn 41.2K/h ·`. The band takes
+the bar's three colours on its own thresholds: mint, amber from 90 %
+projected, red once it estimates an empty point before reset.
 
 Extra rows carry limits a provider reports beside its main windows
 (Claude's per-model weekly caps, Codex's model-specific windows) and never

@@ -25,7 +25,9 @@ use slint::{
     ComponentHandle, Model, ModelRc, PhysicalPosition, SharedString, Timer, TimerMode, VecModel,
 };
 use tickover::menubar;
-use tickover::model::{Balance, BalanceAmount, ProviderReading, Role, TokenRenewal, Window};
+use tickover::model::{
+    Balance, BalanceAmount, ProviderReading, ReadingObservation, Role, TokenRenewal, Window,
+};
 use tickover::plugin::auth;
 use tickover::plugin::manifest::{self, EngineKind, PluginManifest};
 use tickover::plugin::registry::{
@@ -5680,15 +5682,26 @@ fn refresh_model_from(
 
     let mut win_models = window_models.borrow_mut();
     let mut bal_models = balance_models.borrow_mut();
+    let mut has_current_actual = false;
+    let mut has_stale_actual = false;
     let list: Vec<ProviderData> = readings
         .iter()
         .map(|r| {
+            let m = owning_manifest(plugins, &r.id);
+            let freshness = reading_freshness(m, r, now);
+            let has_actual_figures = reading_has_actual_figures(r);
+            if r.error.is_none() && has_actual_figures {
+                if freshness.is_current() {
+                    has_current_actual = true;
+                } else if freshness.is_stale() {
+                    has_stale_actual = true;
+                }
+            }
             // Only a live reading carries window/balance rows; an errored one
             // shows its message instead, with no (and no persisted) row
             // model of either kind.
             let (windows, balances) = match &r.error {
                 None => {
-                    let m = owning_manifest(plugins, &r.id);
                     // `seen_window_for` with the manifest just resolved one
                     // line up — looking up by reading id instead would rerun
                     // `owning_manifest` for every window this row asks about.
@@ -5698,8 +5711,12 @@ fn refresh_model_from(
                         now,
                         &|key| m.and_then(|m| seen_window_for(m, &r.id, key)),
                         &|w, used| {
-                            m.map(|mm| mm.id.as_str()).and_then(|p| {
-                                quota_projection(proj.hist, proj.cache, p, w, used, now)
+                            freshness.sampled_at().and_then(|sampled_at| {
+                                m.map(|mm| mm.id.as_str()).and_then(|p| {
+                                    quota_projection(
+                                        proj.hist, proj.cache, p, w, used, sampled_at, now,
+                                    )
+                                })
                             })
                         },
                     );
@@ -5710,7 +5727,7 @@ fn refresh_model_from(
                 }
                 Some(_) => (ModelRc::default(), ModelRc::default()),
             };
-            let mut d = provider_data_from_reading(r, windows, balances);
+            let mut d = provider_data_from_reading(r, windows, balances, freshness);
             // "quota only" badge (design §6-B): the manifest carries no
             // `[history]` section, so Activity's totals never include this
             // provider — the card's coverage note says as much; the badge
@@ -5737,8 +5754,12 @@ fn refresh_model_from(
         }
     }
 
-    let has_live = readings.iter().any(|r| r.error.is_none());
-    let (updated, updated_live) = header_status(has_live, !readings.is_empty(), pass.reported);
+    let (updated, updated_live) = header_status(
+        has_current_actual,
+        has_stale_actual,
+        !readings.is_empty(),
+        pass.reported,
+    );
     app.set_updated(ss(updated));
     app.set_updated_live(updated_live);
 }
@@ -5846,16 +5867,151 @@ fn every_enabled_plugin_has_reported(
 /// two states need different words — "reading…" is a promise something is
 /// still coming, which a settled, empty install never had coming at all.
 fn header_status(
-    has_live_provider: bool,
+    has_current_provider: bool,
+    has_stale_provider: bool,
     has_provider_reading: bool,
     all_enabled_have_reported: bool,
 ) -> (&'static str, bool) {
-    if has_live_provider {
+    if has_current_provider {
         ("LIVE", true)
+    } else if has_stale_provider {
+        ("STALE", false)
     } else if has_provider_reading || all_enabled_have_reported {
         ("no data", false)
     } else {
         ("reading…", false)
+    }
+}
+
+/// A reading's display-time truth: current enough to call LIVE, known to be
+/// old, or carrying figures whose source time cannot be trusted.  This stays
+/// separate from [`ReadingObservation`]: the model stores the source fact;
+/// this UI policy combines it with the manifest's fetch cadence and the
+/// render clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadingFreshness {
+    Current { sampled_at: u64 },
+    StaleKnown { age_secs: u64 },
+    Unknown,
+}
+
+impl ReadingFreshness {
+    /// A projection may only use a source time that is still current.  In
+    /// particular, this makes stale and time-unknown rows retain their last
+    /// measured bars without drawing a forecast from them.
+    fn sampled_at(self) -> Option<u64> {
+        match self {
+            Self::Current { sampled_at } => Some(sampled_at),
+            Self::StaleKnown { .. } | Self::Unknown => None,
+        }
+    }
+
+    fn is_current(self) -> bool {
+        self.sampled_at().is_some()
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Current { .. } => String::new(),
+            Self::StaleKnown { age_secs } => {
+                format!("Stale · {}", format_observation_age(age_secs))
+            }
+            Self::Unknown => "Age unavailable".to_string(),
+        }
+    }
+
+    fn is_stale(self) -> bool {
+        matches!(self, Self::StaleKnown { .. })
+    }
+}
+
+/// The log-file engine is event-driven: a quiet session can be completely
+/// normal, so its cadence has a fifteen-minute floor. HTTP readings instead
+/// use their manifest's explicit polling cadence without inventing a floor.
+const LOGFILE_STALE_FLOOR_SECS: u64 = 15 * 60;
+
+/// Whether this reading carries a quota fact the user can act on. An empty
+/// successful response is deliberately not one: it must not make the header
+/// live merely because the transport parsed.
+fn reading_has_actual_figures(reading: &ProviderReading) -> bool {
+    reading.windows.iter().any(|w| w.used_percent.is_some())
+        || reading.balances.iter().any(|b| b.is_stated())
+}
+
+/// A response with every stated quota window already past its reset boundary
+/// is not a usable current rollout. Balances are independent current facts,
+/// so the presence of one prevents this window-only rule from hiding it.
+fn only_expired_window_figures(reading: &ProviderReading, now: u64) -> bool {
+    if reading.balances.iter().any(|b| b.is_stated()) {
+        return false;
+    }
+
+    let mut any = false;
+    for window in reading.windows.iter().filter(|w| w.used_percent.is_some()) {
+        any = true;
+        let Some(reset_at) = window.resets_at else {
+            return false;
+        };
+        if reset_at > now {
+            return false;
+        }
+    }
+    any
+}
+
+/// Apply the engine-specific freshness policy to a source observation. A
+/// failed reading is not resurrected here; HTTP throttling marks the retained
+/// clone with `held_after_failure`, which makes that last-known value stale
+/// immediately without changing retry or authentication behavior.
+fn reading_freshness(
+    manifest: Option<&PluginManifest>,
+    reading: &ProviderReading,
+    now: u64,
+) -> ReadingFreshness {
+    if reading.error.is_some() || now == 0 {
+        return ReadingFreshness::Unknown;
+    }
+    let (Some(manifest), Some(observation)) = (manifest, reading.observation) else {
+        return ReadingFreshness::Unknown;
+    };
+    if observation.sampled_at > now {
+        return ReadingFreshness::Unknown;
+    }
+
+    let age_secs = now - observation.sampled_at;
+    let cadence = manifest.refresh_secs.saturating_mul(2);
+    let stale_after = match manifest.engine {
+        EngineKind::HttpApi => cadence,
+        EngineKind::LogFile => cadence.max(LOGFILE_STALE_FLOOR_SECS),
+    };
+    if observation.held_after_failure
+        || age_secs > stale_after
+        || only_expired_window_figures(reading, now)
+    {
+        ReadingFreshness::StaleKnown { age_secs }
+    } else {
+        ReadingFreshness::Current {
+            sampled_at: observation.sampled_at,
+        }
+    }
+}
+
+/// Compact source age for the provider header. It deliberately has no
+/// seconds: source timestamps establish whether a row is safe to call live,
+/// not a live countdown that deserves false precision.
+fn format_observation_age(age_secs: u64) -> String {
+    if age_secs < 60 {
+        return "<1m".to_string();
+    }
+    let days = age_secs / 86_400;
+    let hours = age_secs % 86_400 / 3_600;
+    let minutes = age_secs % 3_600 / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
     }
 }
 
@@ -5901,6 +6057,7 @@ fn provider_data_from_reading(
     reading: &ProviderReading,
     windows: ModelRc<WindowData>,
     balances: ModelRc<BalanceData>,
+    freshness: ReadingFreshness,
 ) -> ProviderData {
     let name = ss(&reading.name);
     let tag = ss(reading.tag.as_deref().unwrap_or_default());
@@ -5917,6 +6074,13 @@ fn provider_data_from_reading(
     // alone would show "no usage reported yet" over its own stated balance
     // forever. Both counts feed the same guard.
     let nothing_to_draw = windows.row_count() == 0 && balances.row_count() == 0;
+    let has_actual_figures = reading_has_actual_figures(reading);
+    let live = reading.error.is_none() && has_actual_figures && freshness.is_current();
+    let stale = reading.error.is_none() && has_actual_figures && freshness.is_stale();
+    let freshness_label =
+        (reading.error.is_none() && has_actual_figures && !freshness.is_current())
+            .then(|| ss(freshness.label()))
+            .unwrap_or_default();
     match &reading.error {
         // Windows the provider reported no percentage for are filtered out
         // before they reach the model, so an account can arrive live and yet
@@ -5938,7 +6102,9 @@ fn provider_data_from_reading(
             name,
             tag,
             account,
-            live: true,
+            live,
+            stale,
+            freshness: freshness_label,
             status: ProviderStatus::Rows,
             windows,
             balances,
@@ -5949,16 +6115,20 @@ fn provider_data_from_reading(
             name,
             tag,
             account,
-            live: true,
+            live,
+            stale,
+            freshness: freshness_label,
             status: ProviderStatus::Message,
-            message: ss("no usage reported yet"),
+            message: ss("No quota figures returned"),
             ..Default::default()
         },
         None => ProviderData {
             name,
             tag,
             account,
-            live: true,
+            live,
+            stale,
+            freshness: freshness_label,
             status: ProviderStatus::Rows,
             windows,
             balances,
@@ -6313,76 +6483,125 @@ fn window_hatch_start(w: &Window) -> Option<u64> {
 /// cancels out of its own derivation, and this function never asks a caller
 /// for one. What is left is `used * period / elapsed`.
 ///
-/// `None` before the window opens, once it has reset, when `used` is not
-/// yet positive, or before `elapsed` clears the floor below — a pace read
-/// off the first few minutes of a five-hour window is noise wearing a
-/// percentage sign, not a projection. The floor is `max(10 minutes, period
-/// / 10)` because both have to hold before the pace means anything: the
-/// window must have run for a flat ten minutes *and* for a tenth of its own
-/// length, and the larger of the two is the threshold that actually decides
-/// when both are true. Plainly: a window whose whole period is ten minutes
-/// or less never clears the floor and never draws a hatch at all — nothing
-/// shipped declares one that short.
+/// `sampled_at` is deliberately separate from `now`: it establishes the
+/// elapsed time that bought the reported percentage, while `now` tells the
+/// caption how long remains to an already-estimated cap. A cached observation
+/// must therefore not make the hatch drift toward the end of its window every
+/// time the one-second UI timer redraws.
+///
+/// `None` before the window opens, once it has actually reset, when `used` is
+/// non-finite or not yet positive, or before the *sampled* elapsed time clears
+/// the floor below — a pace read off the first few minutes of a five-hour
+/// window is noise wearing a percentage sign, not a projection. The floor is
+/// `max(10 minutes, period / 10)` because both have to hold before the pace
+/// means anything: the window must have run for a flat ten minutes *and* for a
+/// tenth of its own length, and the larger of the two is the threshold that
+/// actually decides when both are true. A zero-percent baseline stays hidden:
+/// even for a known active window it has no observed spending rate, and this
+/// keeps floating reset placeholders from looking like a zero forecast.
 ///
 /// Returns the percentage (clamped to 100, rounded to the whole point a
 /// caption ever shows), its tone (1 ok / 2 warn / 3 crit), and — set only
-/// once the pace crosses 100 — when that happens, so the caller can name it
-/// without this function formatting a time zone of its own.
-fn quota_pace(w: &Window, used: f64, now: u64) -> Option<(f32, i32, Option<u64>)> {
+/// once the pace crosses 100 *before the reset* — when that happens, so the
+/// caller can name it without this function formatting a time zone of its
+/// own. Landing exactly at reset remains an amber near-cap forecast, never an
+/// early-exhaustion claim.
+fn quota_pace(w: &Window, used: f64, sampled_at: u64, now: u64) -> Option<(f32, i32, Option<u64>)> {
     let reset = w.resets_at?;
     let start = window_hatch_start(w)?;
-    if now <= start || now >= reset || used <= 0.0 {
+    if start >= reset
+        || sampled_at > now
+        || sampled_at <= start
+        || sampled_at >= reset
+        || now >= reset
+        || !used.is_finite()
+        || used <= 0.0
+    {
         return None;
     }
     let period = reset - start;
-    let elapsed = now - start;
+    let elapsed = sampled_at - start;
     if elapsed < 600.max(period / 10) {
         return None;
     }
     let projected = used * period as f64 / elapsed as f64;
-    if projected < 100.0 {
-        // Rounded before the tone check and the return, not after: `elapsed`
-        // grows every second this is asked again, so the raw value drifts by
-        // a fraction of a point on every tick even when nothing about the
-        // reading itself has changed — invisible in a whole-percent caption,
-        // but the caller feeds this straight into an animated bar width
-        // (`QuotaBlock`'s `proj-pct`, `ui/widgets.slint`), where a value that
-        // never repeats retriggers that bar's own 700ms tween every second
-        // instead of ever letting it settle. Rounding first is the same
-        // choice `used-rounded` already makes for the measured half of the
-        // same bar — see `QuotaBlock`'s own doc: severity follows the
-        // *displayed* value, not the raw one.
+    if !projected.is_finite() {
+        return None;
+    }
+    if projected <= 100.0 {
+        // Rounded before the tone check and the return, not after: a newly
+        // sampled percentage can otherwise nudge the raw value by a fraction
+        // of a point and retrigger `QuotaBlock`'s 700ms hatch tween even when
+        // the displayed caption would not change. Between samples, elapsed is
+        // pinned to `sampled_at` anyway — the whole point of separating it
+        // from the repaint clock — but the same display-stability rule applies
+        // at the next fresh reading. This matches `used-rounded`: severity
+        // follows the displayed value, not a hidden fraction.
         let rounded = projected.round();
         let tone = if rounded >= 90.0 { 2 } else { 1 };
         return Some((rounded as f32, tone, None));
     }
-    // Reaching the cap before reset is the crit state — it names when,
-    // clamped to the reset itself: the straight line can overshoot past it,
-    // but the window cannot cap any later than its own end.
-    let caps_at = start
-        .saturating_add((elapsed as f64 * 100.0 / used) as u64)
-        .min(reset);
+    // Reaching the cap before reset is the crit state. The clamp protects a
+    // large integer losing a few seconds through its f64 conversion; equality
+    // is routed back to the near-cap case below, never presented as early.
+    let cap_elapsed = elapsed as f64 * 100.0 / used;
+    if !cap_elapsed.is_finite() || cap_elapsed.is_sign_negative() {
+        return None;
+    }
+    let caps_at = start.saturating_add(cap_elapsed as u64).min(reset);
+    if caps_at >= reset {
+        return Some((100.0, 2, None));
+    }
     Some((100.0, 3, Some(caps_at)))
 }
 
-/// The hatch's right-hand caption, composed the same way whichever cfg
-/// variant of [`quota_projection`] is asking: the crit case names when the
-/// pace caps out and nothing else — a rate that has already blown past 100%
-/// has nothing more useful to add — otherwise the arrow always appears, with
-/// `burn` (a token figure already formatted behind the `history` feature,
-/// since this function is not) in front of it whenever there is one.
-fn quota_caption(pct: f32, caps_at: Option<u64>, burn: Option<&str>) -> String {
-    match caps_at {
-        Some(caps_at) => {
-            let at = chrono::DateTime::from_timestamp(caps_at as i64, 0)
-                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
-                .unwrap_or_default();
-            format!("caps ~{at}")
+/// A compact, strictly positive interval for a forecast caption. Unlike the
+/// live reset countdown it deliberately omits seconds: the source is a
+/// straight-line estimate, so false second-level precision would make it read
+/// more certain than it is.
+fn format_forecast_duration(secs: u64) -> String {
+    if secs < 60 {
+        return "<1m".to_string();
+    }
+    let days = secs / 86_400;
+    let hours = secs % 86_400 / 3_600;
+    let minutes = secs % 3_600 / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// The hatch caption, composed the same way whichever cfg variant of
+/// [`quota_projection`] is asking. It always names the forecast's status:
+/// "On pace"/"Near cap" at reset or an explicitly estimated early empty
+/// point. A passed estimated point never says the provider has already
+/// exhausted the quota — the latest reported usage may still be below 100%.
+fn quota_caption(
+    pct: f32,
+    caps_at: Option<u64>,
+    reset: u64,
+    now: u64,
+    burn: Option<&str>,
+) -> String {
+    let forecast = match caps_at.filter(|caps_at| *caps_at < reset) {
+        Some(caps_at) if caps_at > now => format!(
+            "Est. empty in {} · {} before reset",
+            format_forecast_duration(caps_at - now),
+            format_forecast_duration(reset - caps_at)
+        ),
+        Some(_) => "Estimate passed · refresh to update".to_string(),
+        None => {
+            let status = if pct >= 90.0 { "Near cap" } else { "On pace" };
+            format!("{status} · ~{pct:.0}% at reset")
         }
-        None => match burn {
-            Some(burn) => format!("burn {burn}/h → ~{pct:.0}%"),
-            None => format!("→ ~{pct:.0}%"),
-        },
+    };
+    match burn {
+        Some(burn) => format!("burn {burn}/h · {forecast}"),
+        None => forecast,
     }
 }
 
@@ -6400,15 +6619,15 @@ fn quota_projection(
     provider: &str,
     w: &Window,
     used: f64,
+    sampled_at: u64,
     now: u64,
 ) -> Option<(f32, i32, String)> {
-    let (pct, tone, caps_at) = quota_pace(w, used, now)?;
-    // Looked up even once the pace has already capped out, where the
-    // caption below never uses it: an over-quota window still keeps
-    // `proj_cache` warm for whatever else asks about this exact (provider,
-    // start) later in the same tick — the HTML report's own burn figure,
-    // for one, which would otherwise have to scan the store a second time
-    // for a window this lookup already touched.
+    let (pct, tone, caps_at) = quota_pace(w, used, sampled_at, now)?;
+    // Looked up for every valid forecast: it gives the local-history variant
+    // useful context without changing its hatch or status. The memo stays warm
+    // for whatever else asks about this exact (provider, start) later in the
+    // same tick — the HTML report's own burn figure, for one, which would
+    // otherwise scan the store a second time for a window this lookup touched.
     let burn = if w.role != Role::Extra {
         window_hatch_start(w).and_then(|start| {
             // The store-touching half, asked once per (provider, start) for
@@ -6421,7 +6640,7 @@ fn quota_projection(
                     tickover::history::query::window_tokens(store, provider, start)
                 })
             })?;
-            let elapsed_h = now.saturating_sub(start).max(1) as f64 / 3600.0;
+            let elapsed_h = sampled_at.saturating_sub(start).max(1) as f64 / 3600.0;
             Some(stats_cli::fmt_tokens(
                 (tokens as f64 / elapsed_h).round() as u64
             ))
@@ -6429,7 +6648,11 @@ fn quota_projection(
     } else {
         None
     };
-    Some((pct, tone, quota_caption(pct, caps_at, burn.as_deref())))
+    Some((
+        pct,
+        tone,
+        quota_caption(pct, caps_at, w.resets_at?, now, burn.as_deref()),
+    ))
 }
 
 #[cfg(not(feature = "history"))]
@@ -6439,10 +6662,15 @@ fn quota_projection(
     _: &str,
     w: &Window,
     used: f64,
+    sampled_at: u64,
     now: u64,
 ) -> Option<(f32, i32, String)> {
-    let (pct, tone, caps_at) = quota_pace(w, used, now)?;
-    Some((pct, tone, quota_caption(pct, caps_at, None)))
+    let (pct, tone, caps_at) = quota_pace(w, used, sampled_at, now)?;
+    Some((
+        pct,
+        tone,
+        quota_caption(pct, caps_at, w.resets_at?, now, None),
+    ))
 }
 
 #[cfg(all(test, not(feature = "history")))]
@@ -6452,10 +6680,10 @@ mod quota_projection_without_history_tests {
     /// The whole point of splitting `quota_pace` out on its own: with the
     /// `history` feature compiled out, `HistoryShared` and `ProjectionCache`
     /// are both `()` and there is no store to ask, yet the hatch still has
-    /// to draw — with the same plain arrow caption a live build shows before
-    /// local history has counted anything for the window.
+    /// to draw — with the same explicit forecast caption a live build shows
+    /// before local history has counted anything for the window.
     #[test]
-    fn draws_the_hatch_with_the_plain_caption_and_no_store_at_all() {
+    fn draws_the_hatch_with_an_explicit_forecast_caption_and_no_store_at_all() {
         let w = Window {
             key: "5H:".into(),
             label: "5H".into(),
@@ -6464,11 +6692,12 @@ mod quota_projection_without_history_tests {
             resets_at: Some(1_018_000),
             period_minutes: Some(300),
         };
-        let (pct, tone, caption) = quota_projection(&(), &(), "codex", &w, 2.0, 1_001_800)
-            .expect("the hatch draws with the history feature compiled out entirely");
+        let (pct, tone, caption) =
+            quota_projection(&(), &(), "codex", &w, 2.0, 1_001_800, 1_001_800)
+                .expect("the hatch draws with the history feature compiled out entirely");
         assert_eq!(pct, 20.0);
         assert_eq!(tone, 1);
-        assert_eq!(caption, "→ ~20%");
+        assert_eq!(caption, "On pace · ~20% at reset");
     }
 }
 
@@ -6496,24 +6725,32 @@ mod quota_pace_tests {
     #[test]
     fn a_closed_window_never_projects() {
         let w = primary(RESET, PERIOD_MIN);
-        assert_eq!(quota_pace(&w, 50.0, START - 500), None, "well before start");
-        assert_eq!(quota_pace(&w, 50.0, START), None, "not open yet");
-        assert_eq!(quota_pace(&w, 50.0, RESET), None, "already reset");
-        assert_eq!(quota_pace(&w, 50.0, RESET + 10), None, "past reset");
+        assert_eq!(
+            quota_pace(&w, 50.0, START - 500, START - 500),
+            None,
+            "well before start"
+        );
+        assert_eq!(quota_pace(&w, 50.0, START, START), None, "not open yet");
+        assert_eq!(quota_pace(&w, 50.0, RESET, RESET), None, "already reset");
+        assert_eq!(
+            quota_pace(&w, 50.0, RESET + 10, RESET + 10),
+            None,
+            "past reset"
+        );
     }
 
     #[test]
     fn below_the_floor_draws_nothing() {
         let w = primary(RESET, PERIOD_MIN);
         // Five minutes into a five-hour window is well under the 1_800s floor.
-        assert_eq!(quota_pace(&w, 2.0, START + 300), None);
+        assert_eq!(quota_pace(&w, 2.0, START + 300, START + 300), None);
     }
 
     #[test]
     fn exactly_at_the_floor_projects_the_straight_line() {
         let w = primary(RESET, PERIOD_MIN);
         let now = START + 1_800; // the floor itself, inclusive
-        let (pct, tone, caps_at) = quota_pace(&w, 2.0, now).expect("the floor itself draws");
+        let (pct, tone, caps_at) = quota_pace(&w, 2.0, now, now).expect("the floor itself draws");
         // used * period / elapsed = 2.0 * 18_000 / 1_800 = 20.0 exactly.
         assert_eq!(pct, 20.0);
         assert_eq!(tone, 1);
@@ -6521,11 +6758,25 @@ mod quota_pace_tests {
     }
 
     #[test]
+    fn a_near_cap_pace_names_its_risk_without_calling_it_early_empty() {
+        let w = primary(RESET, PERIOD_MIN);
+        let sampled_at = START + 1_800;
+        // 9% in one tenth of the window lands at exactly 90% at reset.
+        let (pct, tone, caps_at) = quota_pace(&w, 9.0, sampled_at, sampled_at)
+            .expect("an open sampled window past the floor projects");
+        assert_eq!((pct, tone, caps_at), (90.0, 2, None));
+        assert_eq!(
+            quota_caption(pct, caps_at, RESET, sampled_at, None),
+            "Near cap · ~90% at reset"
+        );
+    }
+
+    #[test]
     fn a_pace_past_the_cap_names_when_it_happens() {
         let w = primary(RESET, PERIOD_MIN);
         let now = START + 1_800;
         // 15% used at the floor projects to 150%, well past the cap.
-        let (pct, tone, caps_at) = quota_pace(&w, 15.0, now).expect("well past 100%");
+        let (pct, tone, caps_at) = quota_pace(&w, 15.0, now, now).expect("well past 100%");
         assert_eq!(pct, 100.0);
         assert_eq!(tone, 3);
         // caps_at = start + elapsed * 100 / used = 1_000_000 + 1_800*100/15.
@@ -6533,27 +6784,97 @@ mod quota_pace_tests {
     }
 
     #[test]
-    fn a_pace_past_the_cap_clamps_to_reset_when_the_raw_estimate_overshoots_it() {
+    fn floating_point_equality_at_reset_is_near_cap_not_early_exhaustion() {
         // At this magnitude a u64 no longer round-trips through f64 exactly
         // (the mantissa holds 52 bits): the raw estimate, mathematically
         // equal to the reset here, computes eight seconds past it. `.min
-        // (reset)` is what stands between that rounding error and a caption
-        // naming a time after the window it belongs to has already ended.
+        // (reset)` used to yield a false red "caps" caption. Exact equality
+        // belongs to the on-pace side of the decision, even when f64 needs
+        // the clamp to get there.
         const PERIOD_MINUTES: u64 = 153_722_867_280_912_930;
         const PERIOD: u64 = PERIOD_MINUTES * 60; // 9_223_372_036_854_775_800
         let w = primary(PERIOD, PERIOD_MINUTES); // start = 0, reset = PERIOD
-        let (_, _, caps_at) = quota_pace(&w, 50.0, PERIOD / 2).expect("well past 100%");
-        assert_eq!(
-            caps_at,
-            Some(PERIOD),
-            "the raw estimate overshoots the reset by 8s at this scale; the clamp pins it back"
-        );
+        let (pct, tone, caps_at) = quota_pace(&w, 50.0, PERIOD / 2, PERIOD / 2)
+            .expect("the window remains open at the sample");
+        assert_eq!((pct, tone, caps_at), (100.0, 2, None));
     }
 
     #[test]
     fn used_at_zero_never_projects() {
         let w = primary(RESET, PERIOD_MIN);
-        assert_eq!(quota_pace(&w, 0.0, START + 1_800), None);
+        assert_eq!(quota_pace(&w, 0.0, START + 1_800, START + 1_800), None);
+    }
+
+    #[test]
+    fn frozen_sample_keeps_the_pace_but_counts_down_to_an_early_estimate() {
+        let w = primary(RESET, PERIOD_MIN);
+        let sampled_at = START + 1_800;
+        let early = quota_pace(&w, 15.0, sampled_at, sampled_at)
+            .expect("a sample past the floor projects from its own elapsed time");
+        assert_eq!(early, (100.0, 3, Some(START + 12_000)));
+        assert_eq!(
+            quota_caption(early.0, early.2, RESET, sampled_at, None),
+            "Est. empty in 2h 50m · 1h 40m before reset"
+        );
+
+        let later_now = sampled_at + 12_000;
+        assert_eq!(
+            quota_pace(&w, 15.0, sampled_at, later_now),
+            Some(early),
+            "a frozen observation must not make the predicted pace drift"
+        );
+        assert_eq!(
+            quota_caption(early.0, early.2, RESET, later_now, None),
+            "Estimate passed · refresh to update",
+            "the reported 15% is still an estimate, not proof that the cap was reached"
+        );
+    }
+
+    #[test]
+    fn reaching_the_cap_at_reset_is_near_cap_not_early_exhaustion() {
+        let w = primary(RESET, PERIOD_MIN);
+        let sampled_at = START + 1_800;
+        let (pct, tone, caps_at) = quota_pace(&w, 10.0, sampled_at, sampled_at)
+            .expect("exactly 100% at reset is still a valid forecast");
+        assert_eq!((pct, tone, caps_at), (100.0, 2, None));
+        assert_eq!(
+            quota_caption(pct, caps_at, RESET, sampled_at, None),
+            "Near cap · ~100% at reset"
+        );
+    }
+
+    #[test]
+    fn invalid_or_closed_samples_never_project() {
+        let w = primary(RESET, PERIOD_MIN);
+        let sampled_at = START + 1_800;
+        for used in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0] {
+            assert_eq!(quota_pace(&w, used, sampled_at, sampled_at), None);
+        }
+        assert_eq!(
+            quota_pace(&w, 10.0, sampled_at + 1, sampled_at),
+            None,
+            "a future observation cannot establish a pace"
+        );
+        assert_eq!(
+            quota_pace(&w, 10.0, sampled_at, RESET),
+            None,
+            "a new actual window may have begun after the sample"
+        );
+        assert_eq!(
+            quota_pace(&primary(RESET, 0), 10.0, sampled_at, sampled_at),
+            None,
+            "a zero-length window has no valid bounds"
+        );
+        let no_reset = Window {
+            resets_at: None,
+            ..primary(RESET, PERIOD_MIN)
+        };
+        let no_period = Window {
+            period_minutes: None,
+            ..primary(RESET, PERIOD_MIN)
+        };
+        assert_eq!(quota_pace(&no_reset, 10.0, sampled_at, sampled_at), None);
+        assert_eq!(quota_pace(&no_period, 10.0, sampled_at, sampled_at), None);
     }
 }
 
@@ -6578,15 +6899,15 @@ mod quota_projection_tests {
     const NOW: u64 = START + 1_800; // exactly at the floor
 
     #[test]
-    fn no_history_still_draws_the_hatch_with_a_plain_caption() {
+    fn no_history_still_draws_the_hatch_with_an_explicit_forecast_caption() {
         let hist: HistoryShared = Rc::new(RefCell::new(None));
         let cache: ProjectionCache = Rc::new(RefCell::new(HashMap::new()));
         let w = primary(RESET, PERIOD_MIN);
-        let (pct, tone, caption) =
-            quota_projection(&hist, &cache, "codex", &w, 2.0, NOW).expect("no store still draws");
+        let (pct, tone, caption) = quota_projection(&hist, &cache, "codex", &w, 2.0, NOW, NOW)
+            .expect("no store still draws");
         assert_eq!(pct, 20.0);
         assert_eq!(tone, 1);
-        assert_eq!(caption, "→ ~20%");
+        assert_eq!(caption, "On pace · ~20% at reset");
     }
 
     #[test]
@@ -6600,12 +6921,12 @@ mod quota_projection_tests {
             .borrow_mut()
             .insert(("codex".to_string(), START), Some(3_600));
         let w = primary(RESET, PERIOD_MIN);
-        let (pct, tone, caption) = quota_projection(&hist, &cache, "codex", &w, 2.0, NOW)
+        let (pct, tone, caption) = quota_projection(&hist, &cache, "codex", &w, 2.0, NOW, NOW)
             .expect("open window, past the floor");
         assert_eq!(pct, 20.0);
         assert_eq!(tone, 1);
         // 3_600 tokens over 0.5h (1_800s) is 7_200/h, formatted "7.2K".
-        assert_eq!(caption, "burn 7.2K/h → ~20%");
+        assert_eq!(caption, "burn 7.2K/h · On pace · ~20% at reset");
     }
 
     #[test]
@@ -6619,12 +6940,12 @@ mod quota_projection_tests {
             role: Role::Extra,
             ..primary(RESET, PERIOD_MIN)
         };
-        let (pct, tone, caption) = quota_projection(&hist, &cache, "codex", &w, 2.0, NOW)
+        let (pct, tone, caption) = quota_projection(&hist, &cache, "codex", &w, 2.0, NOW, NOW)
             .expect("an Extra window still draws its own hatch");
         assert_eq!(pct, 20.0);
         assert_eq!(tone, 1);
         assert_eq!(
-            caption, "→ ~20%",
+            caption, "On pace · ~20% at reset",
             "an Extra window's tokens are the account's, not this window's own"
         );
     }
@@ -7374,8 +7695,23 @@ fn open_history_report(ctx: &Ctx) {
         .filter_map(|r| {
             let w = report_window(r)?;
             let used = w.used_percent?;
+            // A RIGHT NOW report card must share the panel's freshness gate:
+            // without a current source observation, an old percentage would
+            // otherwise acquire a brand-new forecast just because this report
+            // happened to be opened later. `sampled_at()` returns `None` for
+            // both stale-known and timestamp-unknown readings.
+            let manifest = owning_manifest(&plugins, &r.id);
+            let sampled_at = reading_freshness(manifest, r, now).sampled_at()?;
             let id = report_row_id(&plugins, r);
-            let proj = quota_projection(&ctx.history, &ctx.projection_cache, &id, w, used, now);
+            let proj = quota_projection(
+                &ctx.history,
+                &ctx.projection_cache,
+                &id,
+                w,
+                used,
+                sampled_at,
+                now,
+            );
             let weekly = w
                 .period_minutes
                 .map_or(w.role == Role::Secondary, |m| m > 720);
@@ -7396,7 +7732,7 @@ fn open_history_report(ctx: &Ctx) {
             // so this never asks the store a second time.
             let burn_per_hour = proj.as_ref().and_then(|_| {
                 let start = window_hatch_start(w)?;
-                let elapsed_h = now.saturating_sub(start).max(1) as f64 / 3600.0;
+                let elapsed_h = sampled_at.saturating_sub(start).max(1) as f64 / 3600.0;
                 cached_window_tokens(&ctx.projection_cache, (id.clone(), start), || {
                     tickover::history::query::window_tokens(store, &id, start)
                 })
@@ -12303,6 +12639,10 @@ mod title_tests {
         }
     }
 
+    fn current_freshness() -> ReadingFreshness {
+        ReadingFreshness::Current { sampled_at: NOW }
+    }
+
     /// The Primary window's reset time, which is what the auto-ping selects a
     /// window by. A test-local helper now that `primary_window_of` hands back
     /// the whole window (the ping also needs its `used_percent`, and a window
@@ -12465,6 +12805,7 @@ mod title_tests {
             short: "Cx".into(),
             tag: None,
             account: None,
+            observation: None,
             windows,
             balances: Vec::new(),
             error: None,
@@ -12489,6 +12830,7 @@ mod title_tests {
             short: "Cl".into(),
             tag: None,
             account: None,
+            observation: None,
             windows,
             balances: Vec::new(),
             error: error.map(str::to_string),
@@ -12835,9 +13177,13 @@ mod title_tests {
 
     #[test]
     fn header_status_is_not_live_without_a_fresh_provider() {
-        assert_eq!(header_status(false, false, false), ("reading…", false));
-        assert_eq!(header_status(false, true, false), ("no data", false));
-        assert_eq!(header_status(true, true, false), ("LIVE", true));
+        assert_eq!(
+            header_status(false, false, false, false),
+            ("reading…", false)
+        );
+        assert_eq!(header_status(false, false, true, false), ("no data", false));
+        assert_eq!(header_status(true, false, true, false), ("LIVE", true));
+        assert_eq!(header_status(false, true, true, false), ("STALE", false));
     }
 
     /// The third answer: every provider signed out, or every plugin
@@ -12849,12 +13195,12 @@ mod title_tests {
     #[test]
     fn header_status_says_no_data_once_every_enabled_plugin_has_reported_with_nothing_to_show() {
         assert_eq!(
-            header_status(false, false, true),
+            header_status(false, false, false, true),
             ("no data", false),
             "a completed pass with nothing live must not read as still fetching"
         );
         assert_eq!(
-            header_status(false, false, false),
+            header_status(false, false, false, false),
             ("reading…", false),
             "genuinely nothing fetched yet is unchanged"
         );
@@ -12901,6 +13247,7 @@ mod title_tests {
             short: id.into(),
             tag: None,
             account: None,
+            observation: None,
             windows: vec![win("5H", Role::Primary, 1.0, 100, 300)],
             balances: Vec::new(),
             error: None,
@@ -12909,6 +13256,93 @@ mod title_tests {
             in_menu_bar: true,
             bare_when_sole: false,
         }
+    }
+
+    #[test]
+    fn observed_readings_are_current_only_inside_their_engine_cadence() {
+        let mut http = stub_manifest("http", 10);
+        http.engine = EngineKind::HttpApi;
+        http.refresh_secs = 60;
+        let mut reading = stub_reading("http");
+
+        assert_eq!(
+            reading_freshness(Some(&http), &reading, NOW),
+            ReadingFreshness::Unknown,
+            "a response without a trustworthy observation time is never LIVE"
+        );
+
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW - 120,
+            held_after_failure: false,
+        });
+        assert_eq!(
+            reading_freshness(Some(&http), &reading, NOW),
+            ReadingFreshness::Current {
+                sampled_at: NOW - 120
+            }
+        );
+
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW - 121,
+            held_after_failure: false,
+        });
+        assert_eq!(
+            reading_freshness(Some(&http), &reading, NOW),
+            ReadingFreshness::StaleKnown { age_secs: 121 }
+        );
+
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW - 1,
+            held_after_failure: true,
+        });
+        assert_eq!(
+            reading_freshness(Some(&http), &reading, NOW),
+            ReadingFreshness::StaleKnown { age_secs: 1 },
+            "a cached result held after a transient failure is immediately stale"
+        );
+
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW + 1,
+            held_after_failure: false,
+        });
+        assert_eq!(
+            reading_freshness(Some(&http), &reading, NOW),
+            ReadingFreshness::Unknown,
+            "a future source timestamp cannot be presented as live"
+        );
+
+        let mut log = stub_manifest("log", 20);
+        log.refresh_secs = 60;
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW - 900,
+            held_after_failure: false,
+        });
+        assert_eq!(
+            reading_freshness(Some(&log), &reading, NOW),
+            ReadingFreshness::Current {
+                sampled_at: NOW - 900
+            },
+            "event-driven logs retain the fifteen-minute floor"
+        );
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW - 901,
+            held_after_failure: false,
+        });
+        assert_eq!(
+            reading_freshness(Some(&log), &reading, NOW),
+            ReadingFreshness::StaleKnown { age_secs: 901 }
+        );
+
+        reading.observation = Some(ReadingObservation {
+            sampled_at: NOW,
+            held_after_failure: false,
+        });
+        reading.windows[0].resets_at = Some(NOW);
+        assert_eq!(
+            reading_freshness(Some(&log), &reading, NOW),
+            ReadingFreshness::StaleKnown { age_secs: 0 },
+            "a response containing only expired window figures cannot forecast a new rollout"
+        );
     }
 
     #[test]
@@ -13598,6 +14032,7 @@ mod title_tests {
             short: "Cl".into(),
             tag: None,
             account: None,
+            observation: None,
             windows: vec![win("5H", Role::Primary, 1.0, 100, 300)],
             balances: Vec::new(),
             error: None,
@@ -14291,6 +14726,7 @@ mod title_tests {
             short: "Cx".into(),
             tag: None,
             account: None,
+            observation: None,
             windows,
             balances: Vec::new(),
             error: error.map(str::to_string),
@@ -14616,7 +15052,12 @@ mod title_tests {
             quota_status: Some(blocked_quota()),
             ..reading_with(Vec::new(), None)
         };
-        let data = provider_data_from_reading(&blocked, ModelRc::default(), ModelRc::default());
+        let data = provider_data_from_reading(
+            &blocked,
+            ModelRc::default(),
+            ModelRc::default(),
+            current_freshness(),
+        );
 
         // Through `notice`, not `message`. Routing it through the message put
         // the refusal in the same faint grey as "no usage reported yet" and
@@ -14637,6 +15078,45 @@ mod title_tests {
             data.message, "no usage reported yet",
             "the friendly sentence is exactly the one that would hide this"
         );
+    }
+
+    #[test]
+    fn provider_freshness_never_promotes_missing_or_old_figures_to_live() {
+        let empty = reading_with(Vec::new(), None);
+        let no_figures = provider_data_from_reading(
+            &empty,
+            ModelRc::default(),
+            ModelRc::default(),
+            current_freshness(),
+        );
+        assert!(!no_figures.live);
+        assert!(!no_figures.stale);
+        assert_eq!(no_figures.message, "No quota figures returned");
+        assert_eq!(no_figures.freshness, "");
+
+        let observed = reading_with(vec![win("5H", Role::Primary, 12.0, 600, 300)], None);
+        let stale = provider_data_from_reading(
+            &observed,
+            ModelRc::default(),
+            ModelRc::default(),
+            ReadingFreshness::StaleKnown { age_secs: 61 },
+        );
+        assert!(!stale.live);
+        assert!(stale.stale);
+        assert_eq!(stale.freshness, "Stale · 1m");
+
+        let unknown = provider_data_from_reading(
+            &observed,
+            ModelRc::default(),
+            ModelRc::default(),
+            ReadingFreshness::Unknown,
+        );
+        assert!(!unknown.live);
+        assert!(
+            !unknown.stale,
+            "unknown is neutral, not a false stale alarm"
+        );
+        assert_eq!(unknown.freshness, "Age unavailable");
     }
 
     /// The other half of the same rule, kept here so it cannot live in one of
@@ -14663,7 +15143,12 @@ mod title_tests {
             "and so do the windows, which is the older half of it"
         );
 
-        let data = provider_data_from_reading(&broken, ModelRc::default(), ModelRc::default());
+        let data = provider_data_from_reading(
+            &broken,
+            ModelRc::default(),
+            ModelRc::default(),
+            current_freshness(),
+        );
         assert_eq!(data.message, "session expired");
         assert_eq!(
             data.notice, "",
@@ -14680,7 +15165,12 @@ mod title_tests {
         let mut broken = reading_with(Vec::new(), None);
         broken.fail("no \u{202E}credentials\n found\u{200B}");
 
-        let data = provider_data_from_reading(&broken, ModelRc::default(), ModelRc::default());
+        let data = provider_data_from_reading(
+            &broken,
+            ModelRc::default(),
+            ModelRc::default(),
+            current_freshness(),
+        );
         assert_eq!(
             data.message,
             tickover::plugin::sanitize_provider_text("no \u{202E}credentials\n found\u{200B}"),
@@ -14725,7 +15215,8 @@ mod title_tests {
 
         let mut models: HashMap<String, WindowModel> = HashMap::new();
         let windows = reconcile_window_model(&mut models, "codex", rows);
-        let data = provider_data_from_reading(&reading, windows, ModelRc::default());
+        let data =
+            provider_data_from_reading(&reading, windows, ModelRc::default(), current_freshness());
 
         assert_eq!(
             data.status,
@@ -14753,7 +15244,13 @@ mod title_tests {
             ..reading_with(vec![win("5H", Role::Primary, 12.0, 600, 300)], None)
         };
         assert_eq!(
-            provider_data_from_reading(&fine, ModelRc::default(), ModelRc::default()).notice,
+            provider_data_from_reading(
+                &fine,
+                ModelRc::default(),
+                ModelRc::default(),
+                current_freshness(),
+            )
+            .notice,
             ""
         );
     }
@@ -14781,7 +15278,8 @@ mod title_tests {
         let reading = reading_with(Vec::new(), None);
         let balances = one_balance_row("Spend", "used 12.34 USD");
 
-        let data = provider_data_from_reading(&reading, ModelRc::default(), balances);
+        let data =
+            provider_data_from_reading(&reading, ModelRc::default(), balances, current_freshness());
 
         assert_eq!(
             data.status,

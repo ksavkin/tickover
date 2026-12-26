@@ -41,12 +41,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::model::{ProviderReading, TokenRenewal, Window};
+use crate::model::{ProviderReading, ReadingObservation, TokenRenewal, Window};
 use crate::plugin::auth;
 use crate::plugin::json_path_get;
 use crate::plugin::manifest::{
@@ -120,6 +120,7 @@ fn fetch_surface(
         // below only for `from = "field"` — see `resolve_tag`.
         tag: resolve_tag(m, surface, None),
         account: None,
+        observation: None,
         windows: Vec::new(),
         quota_status: None,
         balances: Vec::new(),
@@ -260,6 +261,11 @@ fn fetch_surface(
         // itself only cloned the `Arc`, under `throttle`'s process-wide
         // lock; this one runs back on this thread, lock-free.
         throttle::Decision::Serve(cached) => return (*cached).clone(),
+        throttle::Decision::ServeAfterFailure(cached) => {
+            let mut held = (*cached).clone();
+            mark_held_after_failure(&mut held);
+            return held;
+        }
         throttle::Decision::Blocked(message) => {
             reading.fail(message);
             return reading;
@@ -395,6 +401,37 @@ struct ThrottleContext<'a> {
     limits: throttle::Limits,
 }
 
+/// Current Unix time, but only when the operating system can provide a value
+/// at or after the epoch. A response without that value remains an honest
+/// timestamp-unknown observation; it is never silently restamped when the UI
+/// redraws it later.
+fn sampled_at_now() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
+}
+
+/// Build the observation stored with a successful parsed response. Kept
+/// separate from [`sampled_at_now`] so the unavailable-clock path is explicit
+/// and directly testable.
+fn observation_from_sample_time(sampled_at: Option<u64>) -> Option<ReadingObservation> {
+    sampled_at.map(|sampled_at| ReadingObservation {
+        sampled_at,
+        held_after_failure: false,
+    })
+}
+
+/// Mark only the clone served while a transient failure is still in effect.
+/// The throttle cache retains its successful observation unchanged, so a
+/// future normal min-interval serve does not inherit a stale flag once a new
+/// successful response has reset the failure state.
+fn mark_held_after_failure(reading: &mut ProviderReading) {
+    if let Some(observation) = &mut reading.observation {
+        observation.held_after_failure = true;
+    }
+}
+
 /// `now` is the moment `perform` returned, not any earlier — see the call
 /// site's own comment for why.
 fn apply_usage_response(
@@ -425,6 +462,11 @@ fn apply_usage_response(
             // window at all, where `windows` is legitimately empty and the
             // status is the only thing the provider said.
             reading.quota_status = parse_quota(value, m);
+            // This is intentionally after `parse_usage`: an HTTP response
+            // that fails the manifest's parse contract is a failure, not a
+            // fresh sample. If the wall clock is unavailable, leave the
+            // observation absent rather than inventing a rendering-time one.
+            reading.observation = observation_from_sample_time(sampled_at_now());
             // Cached only on this arm, not for a body that failed to parse:
             // the provider did answer, and asking it again a second later
             // would get the same answer. What it costs is one stale minute
@@ -3205,6 +3247,7 @@ mod tests {
             short: "Cx".into(),
             tag: None,
             account: None,
+            observation: None,
             windows,
             error: None,
             token_renewal: TokenRenewal::No,
@@ -3765,6 +3808,7 @@ mod tests {
             short: "Ts".to_string(),
             tag: None,
             account: None,
+            observation: None,
             windows: Vec::new(),
             quota_status: None,
             balances: Vec::new(),
@@ -3773,6 +3817,29 @@ mod tests {
             in_menu_bar: true,
             bare_when_sole: false,
         }
+    }
+
+    #[test]
+    fn successful_http_observation_requires_a_clock_and_a_failure_hold_marks_only_its_clone() {
+        assert_eq!(observation_from_sample_time(None), None);
+        assert_eq!(
+            observation_from_sample_time(Some(1_800_000_000)),
+            Some(crate::model::ReadingObservation {
+                sampled_at: 1_800_000_000,
+                held_after_failure: false,
+            })
+        );
+
+        let mut held = blank_reading("held");
+        held.observation = observation_from_sample_time(Some(1_800_000_000));
+        mark_held_after_failure(&mut held);
+        assert_eq!(
+            held.observation,
+            Some(crate::model::ReadingObservation {
+                sampled_at: 1_800_000_000,
+                held_after_failure: true,
+            })
+        );
     }
 
     /// [`apply_usage_response`] is what [`fetch_surface`] reaches once

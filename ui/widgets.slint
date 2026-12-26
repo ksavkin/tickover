@@ -122,7 +122,11 @@ export component QuotaBlock inherits VerticalLayout {
     // counts as quota.
     in property <float> proj-pct: 0;   // where the projection lands; 0 = none
     in property <int> proj-tone: 1;    // 1 ok / 2 warn / 3 crit
-    in property <string> burn-line: "";// "→ ~74%" / "burn 41.2K/h → ~74%" / "caps ~20:12"
+    // A compact forecast sentence, optionally prefixed with a local-token
+    // burn rate. It is separate from the reset clock below so a dated weekly
+    // reset and a long early-empty estimate are both fully readable at the
+    // panel's 420px width.
+    in property <string> burn-line: "";
 
     // The 0.4pp this shifts the bar's colour boundary by is invisible.
     property <color> accent: Theme.sev(root.used-rounded);
@@ -230,42 +234,46 @@ export component QuotaBlock inherits VerticalLayout {
         }
     }
 
-    // RESETS, on its own line under the bar: "resets in 6d 2h · 19 Jul 22:18".
-    // The pace figure that used to occupy its own column is now carried by the
-    // white tick, plus the bar's hover tooltip — the same information without a
-    // column that only makes sense once you have read the legend.
-    if !root.not-started : HorizontalLayout {
-        spacing: 4px;
-        Text {
-            // "resets in" only fits an actual countdown — `reset-rel-kind`
-            // is `unknown` for a window with usage reported but no
-            // `resets_at`, `due` for a window whose reset has already
-            // passed (its period unknown, so the next boundary can't be
-            // projected), and `known` for the ordinary case, where
-            // `reset-rel` carries the countdown text itself.
-            text: root.reset-rel-kind == ResetRelKind.unknown ? "next reset unknown"
-                : root.reset-rel-kind == ResetRelKind.due ? "reset due"
-                : "resets in \{root.reset-rel}";
-            font-size: 11px;
-            color: Theme.text-dim;
-            vertical-alignment: center;
+    // Reset and forecast each keep their own line. A weekly reset can carry a
+    // date, and an estimated early empty point can carry two durations; making
+    // either compete for the right side of one row turned both into clipped
+    // fragments on the native 420px card.
+    if !root.not-started : VerticalLayout {
+        spacing: 3px;
+        // RESETS: "resets in 6d 2h · 19 Jul 22:18".
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                // "resets in" only fits an actual countdown — `reset-rel-kind`
+                // is `unknown` for a window with usage reported but no
+                // `resets_at`, `due` for a window whose reset has already
+                // passed (its period unknown, so the next boundary can't be
+                // projected), and `known` for the ordinary case, where
+                // `reset-rel` carries the countdown text itself.
+                text: root.reset-rel-kind == ResetRelKind.unknown ? "next reset unknown"
+                    : root.reset-rel-kind == ResetRelKind.due ? "reset due"
+                    : "resets in \{root.reset-rel}";
+                font-size: 11px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+            }
+            if root.reset-at != "" : Text {
+                text: "· \{root.reset-at}";
+                font-size: 11px;
+                color: Theme.text-faint;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 4px; }
         }
-        if root.reset-at != "" : Text {
-            text: "· \{root.reset-at}";
-            font-size: 11px;
-            color: Theme.text-faint;
-            vertical-alignment: center;
-        }
-        Rectangle { horizontal-stretch: 1; min-width: 4px; }
-        // Right side of the resets line: the pace the hatch above draws, as
-        // a clock reading — "→ ~74%" on its own, "burn 41.2K/h → ~74%" once
-        // local history names the rate, or "caps ~20:12" once it crosses
-        // 100%.
+        // The hatch's textual counterpart is explicit about its state, and
+        // wraps rather than eliding its last clause. No second bar or clock
+        // repeats the same estimate: the hatch remains the only visual mark.
         if root.burn-line != "" : Text {
             text: root.burn-line;
             font-size: 10px;
             color: root.proj-tone == 1 ? Theme.text-faint : root.proj-color;
-            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
         }
     }
 }

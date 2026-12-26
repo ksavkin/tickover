@@ -49,7 +49,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
 
-use crate::model::{ProviderReading, TokenRenewal, Window};
+use crate::model::{ProviderReading, ReadingObservation, TokenRenewal, Window};
 use crate::plugin::manifest::{
     AccountMatchConfig, AccountType, LogFileConfig, LogFileFormat, LogFileSelect, PeriodMode,
     PluginManifest, ResetsAtFormat, Role as ManifestRole, WindowConfig,
@@ -122,6 +122,7 @@ pub fn fetch(
                 short: m.menu_label.clone(),
                 tag: None,
                 account: None,
+                observation: None,
                 windows: Vec::new(),
                 quota_status: None,
                 balances: Vec::new(),
@@ -210,6 +211,7 @@ fn fetch_from_root(
         short: m.menu_label.clone(),
         tag: None,
         account: resolve_account(m),
+        observation: None,
         windows: Vec::new(),
         quota_status: None,
         // This engine reads log lines: a line records a window, never a
@@ -232,7 +234,13 @@ fn fetch_from_root(
         Some(raw) => {
             reading.tag = resolve_tag(m, Some(&raw.container));
             match windows_from_raw(m, lf, &raw) {
-                Ok(windows) => reading.windows = windows,
+                Ok(windows) => {
+                    reading.windows = windows;
+                    reading.observation = raw.sampled_at.map(|sampled_at| ReadingObservation {
+                        sampled_at,
+                        held_after_failure: false,
+                    });
+                }
                 Err(message) => reading.fail(message),
             }
         }
@@ -338,7 +346,7 @@ fn secondary_accounts(
         .iter()
         .filter(|(value, _)| value.as_str() != expected.as_str()) // the primary already covers this login
         .filter(|(_, g)| g.ts >= cutoff) // drop accounts whose window has since reset
-        .map(|(value, g)| build_secondary_reading(m, lf, value, &g.raw))
+        .map(|(value, g)| build_secondary_reading(m, lf, value, &g.raw, g.ts))
         .collect()
 }
 
@@ -349,6 +357,7 @@ fn build_secondary_reading(
     lf: &LogFileConfig,
     value: &str,
     raw: &RawReading,
+    sampled_at: u64,
 ) -> ProviderReading {
     // A secondary account row carries the same verdict as the primary one: a
     // reading nothing could be got out of is an error here too, rather than an
@@ -375,6 +384,7 @@ fn build_secondary_reading(
         short: m.menu_label.clone(),
         tag: resolve_tag(m, Some(&raw.container)),
         account: None,
+        observation: None,
         windows: Vec::new(),
         balances: Vec::new(),
         error: None,
@@ -392,7 +402,16 @@ fn build_secondary_reading(
     // here, it was a second one that happened to agree — and a rule living in
     // two places is the shape this project's last latent hole had.
     match windows_from_raw(m, lf, raw) {
-        Ok(windows) => reading.windows = windows,
+        Ok(windows) => {
+            reading.windows = windows;
+            // The group retained this exact line's timestamp while selecting
+            // its newest account entry; do not infer freshness from the file
+            // mtime or read the line again here.
+            reading.observation = Some(ReadingObservation {
+                sampled_at,
+                held_after_failure: false,
+            });
+        }
         Err(message) => reading.fail(message),
     }
     reading
@@ -543,6 +562,16 @@ fn read_line_capped(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Re
     Ok(CappedLine::Read)
 }
 
+/// The source timestamp convention shared by primary selection and grouped
+/// secondary accounts. It is deliberately the JSONL line's own RFC3339
+/// string, not metadata from the file that happened to contain it.
+fn log_line_timestamp(value: &Value) -> Option<u64> {
+    value
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601)
+}
+
 /// One file's readings, folded down to at most one per `field` value as the
 /// scan goes rather than materialised line by line and folded afterwards: a
 /// value's kept entry is only replaced by a line with a strictly newer
@@ -603,11 +632,7 @@ fn parse_file_groups(
         let Some(field_value) = json_path(container, field).and_then(Value::as_str) else {
             continue; // no plan tier → not attributable to an account
         };
-        let Some(ts) = value
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_iso8601)
-        else {
+        let Some(ts) = log_line_timestamp(&value) else {
             continue; // no timestamp → can't place it on the recency line
         };
         if out
@@ -616,9 +641,10 @@ fn parse_file_groups(
         {
             continue; // this file already kept a line for `field_value` at least as new
         }
-        let Some(raw) = parse_container(container) else {
+        let Some(mut raw) = parse_container(container) else {
             continue; // a slot-less container carries no usage
         };
+        raw.sampled_at = Some(ts);
         out.insert(field_value.to_string(), (ts, raw));
     }
     out
@@ -688,6 +714,11 @@ struct RawReading {
     primary: Option<RawSlot>,
     secondary: Option<RawSlot>,
     container: Value,
+    /// Timestamp from the outer JSONL line that supplied this container.
+    /// `None` is intentionally possible for direct parser callers and lines
+    /// whose source timestamp cannot be parsed; it is never replaced by the
+    /// file mtime.
+    sampled_at: Option<u64>,
 }
 
 /// Effective `[min, max]` period-length bounds (minutes) a raw slot must
@@ -1163,7 +1194,8 @@ fn parse_file(
             if !container_matches(container, account_match) {
                 continue;
             }
-            if let Some(raw) = parse_container(container) {
+            if let Some(mut raw) = parse_container(container) {
+                raw.sampled_at = log_line_timestamp(&value);
                 match select {
                     // The one policy this engine's scan implements: each
                     // qualifying line replaces the one kept before it, so the
@@ -1247,6 +1279,7 @@ fn parse_container(value: &Value) -> Option<RawReading> {
         primary,
         secondary,
         container: value.clone(),
+        sampled_at: None,
     })
 }
 
@@ -1771,6 +1804,40 @@ mod tests {
         )
         .expect("the documented inline shape must survive the pre-filter");
         assert_eq!(raw.primary.unwrap().used_percent, 55.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn selected_log_line_keeps_its_own_timestamp_not_the_file_mtime() {
+        let dir = temp_dir("selected-line-timestamp");
+        let selected = "2026-07-21T12:34:56Z";
+        let path = write_file(
+            &dir,
+            "rollout-selected.jsonl",
+            &[
+                ts_weekly_line("2026-07-20T00:00:00Z", "plus", 11.0),
+                json!({
+                    "timestamp": selected,
+                    "rate_limits": {
+                        "primary": { "used_percent": 42.0, "window_minutes": 300 }
+                    }
+                })
+                .to_string(),
+            ],
+        );
+        set_mtime(&path, UNIX_EPOCH);
+
+        let raw = parse_file(
+            &path,
+            "test-plugin",
+            "rate_limits",
+            None,
+            LogFileFormat::Jsonl,
+            LogFileSelect::Last,
+        )
+        .expect("the selected JSONL line is parsed");
+
+        assert_eq!(raw.sampled_at, parse_iso8601(selected));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2985,6 +3052,14 @@ mod tests {
             "secondary rows are popup-only; the pill stays on the current login"
         );
         assert_eq!(plus.secondary_window().unwrap().used_percent, Some(100.0));
+        assert_eq!(
+            plus.observation,
+            Some(ReadingObservation {
+                sampled_at: parse_iso8601("2026-07-21T12:00:00Z").unwrap(),
+                held_after_failure: false,
+            }),
+            "the secondary row uses its selected group line, not a file timestamp"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3007,9 +3082,10 @@ mod tests {
             primary: Some(slot(10.0, Some(300))),
             secondary: None,
             container: json!({}),
+            sampled_at: None,
         };
         let hostile = format!("pro\u{202E}\nteam{}", "x".repeat(200));
-        let reading = build_secondary_reading(&m, lf, &hostile, &raw);
+        let reading = build_secondary_reading(&m, lf, &hostile, &raw, 1_800_000_000);
 
         assert!(
             reading.id.starts_with("codex#"),
@@ -3029,7 +3105,7 @@ mod tests {
 
         // An ordinary plan value still becomes exactly the id it always did —
         // the fix must not change the case every shipped manifest relies on.
-        let plain = build_secondary_reading(&m, lf, "plus", &raw);
+        let plain = build_secondary_reading(&m, lf, "plus", &raw, 1_800_000_000);
         assert_eq!(plain.id, "codex#plus");
     }
 
